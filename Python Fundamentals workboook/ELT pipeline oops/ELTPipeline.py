@@ -249,12 +249,22 @@ class DataPipeline:
             except Exception as e:
                 self.__metrics['errors'].append(str(e))
                 if i == self.max_retries:
-                 raise
+                    raise
                 time.sleep(2 ** i)
             else:
                 self.__metrics['rows_loaded'] = n
                 return n 
 
+    def __enter__(self) -> "DataPipeline":
+        logger.info("Entering pipeline context: %s", self.name)
+        return self
+    
+    def __exit__(self, exc_type, exc_value, traceback) -> bool:
+        logger.info(
+            "Pipeline [%s] context exited; status=%s, duration=%ss",
+            self.name, self.status, self.__metrics["duration_sec"],
+        )  # False means exceptions are not silently suppressed.
+        return False
         
   
     def __repr__(self): 
@@ -269,7 +279,7 @@ class DataPipeline:
 # USAGE EXAMPLE 
 # ══════════════════════════════════════════════════════ 
 if __name__ == '__main__': 
-    pipeline = DataPipeline( 
+    with DataPipeline( 
         name        = 'customer_etl', 
         extractor   = CSVExtractor('crm', 'customers_raw.csv'), 
         transformer =ChainedTransformer( [CleanTransformer( 
@@ -277,9 +287,9 @@ if __name__ == '__main__':
                           drop_duplicates=True),
                           UpperCaseTransformer()]), 
         loader      = CSVLoader('customers_clean.csv'), 
-    ) 
+    ) as pipeline:
   
-    metrics = pipeline.run() 
-    print('\n--- Pipeline Metrics ---') 
-    for k, v in metrics.items(): 
+      metrics = pipeline.run() 
+      print('\n--- Pipeline Metrics ---') 
+      for k, v in metrics.items(): 
         print(f'  {k:<20}: {v}') 
