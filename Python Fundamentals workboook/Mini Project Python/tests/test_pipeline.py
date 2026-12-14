@@ -1,5 +1,5 @@
 """
-Tests for Milestone 3 (Parts 1–6): Configuration, Extraction, Transformation, Models, Loaders, and Pipeline.
+Tests for Milestone 3 (Parts 1–7): Configuration, Extraction, Transformation, Models, Loaders, Pipeline, and Reporting.
 
 Uses plain `assert` statements and runs directly with:
     python tests/test_pipeline.py
@@ -68,6 +68,17 @@ from src.transformers import (
     sort_records,
     transform_exchange_rates,
     validate_records,
+)
+from src.report import (
+    analyze_best_usd_conversion,
+    analyze_big_moves_per_year,
+    analyze_gap_filling,
+    analyze_inr_movement,
+    analyze_usd_jpy_cross_rate,
+    analyze_volatility,
+    fetch_direct_usd_jpy_rate,
+    generate_report,
+    run_all_analyses,
 )
 
 
@@ -1804,8 +1815,383 @@ def test_data_pipeline_unavailable_filled_and_loader_summary_validation():
     assert _count_valid_and_filled([{"id": 1}, {"id": 2}]) == (2, 0, 0)
 
 
+# ---------------------------------------------------------------------------
+# Milestone 3, Part 7 Tests: Business Analysis and Reporting
+# ---------------------------------------------------------------------------
+
+
+def _sample_analysis_dataset():
+    """Build a small controlled dataset with real, filled, and unavailable rows."""
+    return [
+        # 2021-01-01: JPY is leading unavailable; USD & EUR start real
+        {
+            "date": date(2021, 1, 1),
+            "base_currency": "INR",
+            "target_currency": "JPY",
+            "rate": None,
+            "is_filled": False,
+            "is_available": False,
+            "pct_change": None,
+            "classification": "Unavailable",
+        },
+        {
+            "date": date(2021, 1, 1),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": 0.0100,
+            "is_filled": False,
+            "is_available": True,
+            "pct_change": None,
+            "classification": "No History",
+        },
+        {
+            "date": date(2021, 1, 1),
+            "base_currency": "INR",
+            "target_currency": "EUR",
+            "rate": 0.0100,
+            "is_filled": False,
+            "is_available": True,
+            "pct_change": None,
+            "classification": "No History",
+        },
+        # 2021-01-02: USD filled (must NOT affect Analysis 1, 2, 3, or 4); JPY starts real
+        {
+            "date": date(2021, 1, 2),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": 0.0100,
+            "is_filled": True,
+            "is_available": True,
+            "pct_change": None,
+            "classification": "Filled",
+        },
+        {
+            "date": date(2021, 1, 2),
+            "base_currency": "INR",
+            "target_currency": "JPY",
+            "rate": 1.5000,
+            "is_filled": False,
+            "is_available": True,
+            "pct_change": None,
+            "classification": "No History",
+        },
+        # 2021-01-04: USD weakens -10% (Big Move); EUR strengthens +2% (Big Move); JPY unchanged (1 real pct)
+        {
+            "date": date(2021, 1, 4),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": 0.0090,
+            "is_filled": False,
+            "is_available": True,
+            "pct_change": -10.0,
+            "classification": "Big Move",
+        },
+        {
+            "date": date(2021, 1, 4),
+            "base_currency": "INR",
+            "target_currency": "EUR",
+            "rate": 0.0102,
+            "is_filled": False,
+            "is_available": True,
+            "pct_change": 2.0,
+            "classification": "Big Move",
+        },
+        {
+            "date": date(2021, 1, 4),
+            "base_currency": "INR",
+            "target_currency": "JPY",
+            "rate": 1.5000,
+            "is_filled": False,
+            "is_available": True,
+            "pct_change": 0.0,
+            "classification": "Stable",
+        },
+        # 2022-02-10: USD strengthens +20% vs Jan 4 (Big Move); EUR +1% (Big Move)
+        {
+            "date": date(2022, 2, 10),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": 0.0108,
+            "is_filled": False,
+            "is_available": True,
+            "pct_change": 20.0,
+            "classification": "Big Move",
+        },
+        {
+            "date": date(2022, 2, 10),
+            "base_currency": "INR",
+            "target_currency": "EUR",
+            "rate": 0.010302,
+            "is_filled": False,
+            "is_available": True,
+            "pct_change": 1.0,
+            "classification": "Big Move",
+        },
+        # 2022-02-11: filled day for USD & EUR (even if mislabeled in bad test, excluded via _is_real_observation)
+        {
+            "date": date(2022, 2, 11),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": 0.0108,
+            "is_filled": True,
+            "is_available": True,
+            "pct_change": None,
+            "classification": "Filled",
+        },
+        {
+            "date": date(2022, 2, 11),
+            "base_currency": "INR",
+            "target_currency": "EUR",
+            "rate": 0.010302,
+            "is_filled": True,
+            "is_available": True,
+            "pct_change": None,
+            "classification": "Filled",
+        },
+    ]
+
+
+def test_analysis_1_and_2_inr_movement_ranking_and_volatility():
+    """Verify INR movement direction, ranking, sample stdev volatility, and insufficient data."""
+    records = _sample_analysis_dataset()
+
+    inr_result = analyze_inr_movement(records)
+    ranked = inr_result["ranked"]
+    # Overall real period:
+    # USD: 0.0100 -> 0.0108 (+8.0%, Strengthened)
+    # EUR: 0.0100 -> 0.010302 (+3.02%, Strengthened)
+    # JPY: 1.5000 -> 1.5000 (0.0%, Unchanged)
+    assert [r["target_currency"] for r in ranked] == ["USD", "EUR", "JPY"]
+    assert ranked[0]["direction"] == "Strengthened"
+    assert abs(ranked[0]["pct_change"] - 8.0) < 1e-9
+    assert ranked[1]["direction"] == "Strengthened"
+    assert abs(ranked[1]["pct_change"] - 3.02) < 1e-9
+    assert ranked[2]["direction"] == "Unchanged"
+    assert ranked[2]["pct_change"] == 0.0
+
+    # Weakening check: if rate drops from 0.0200 to 0.0180 -> -10% (Weakened)
+    weak_records = [
+        {
+            "date": date(2021, 1, 1),
+            "target_currency": "GBP",
+            "rate": 0.0200,
+            "is_filled": False,
+            "is_available": True,
+        },
+        {
+            "date": date(2021, 1, 2),
+            "target_currency": "GBP",
+            "rate": 0.0180,
+            "is_filled": False,
+            "is_available": True,
+        },
+    ]
+    weak_res = analyze_inr_movement(weak_records)["ranked"][0]
+    assert weak_res["direction"] == "Weakened"
+    assert abs(weak_res["pct_change"] - (-10.0)) < 1e-9
+
+    # Analysis 2: Volatility
+    vol = analyze_volatility(records)
+    # USD has [-10.0, 20.0] -> stdev ~ 21.2132; EUR has [2.0, 1.0] -> stdev ~ 0.7071; JPY has only [0.0] -> insufficient
+    assert vol["most_volatile"] == "USD"
+    by_curr = {item["target_currency"]: item for item in vol["all_currencies"]}
+    assert by_curr["USD"]["observation_count"] == 2
+    assert by_curr["EUR"]["observation_count"] == 2
+    assert by_curr["USD"]["stdev_pct"] > by_curr["EUR"]["stdev_pct"]
+    assert by_curr["JPY"]["stdev_pct"] is None
+    assert "Insufficient" in by_curr["JPY"]["status"]
+
+
+def test_analysis_3_and_4_big_moves_and_best_usd_conversion():
+    """Verify Big Move counts per currency/year and best/worst USD conversion over last 12 months."""
+    records = _sample_analysis_dataset()
+
+    bm = analyze_big_moves_per_year(records)
+    assert bm["years"] == [2021, 2022]
+    assert bm["counts_by_currency"]["USD"][2021] == 1
+    assert bm["counts_by_currency"]["USD"][2022] == 1
+    assert bm["counts_by_currency"]["EUR"][2021] == 1
+    assert bm["counts_by_currency"]["EUR"][2022] == 1
+    assert bm["counts_by_currency"]["JPY"][2021] == 0
+    assert bm["totals_by_currency"]["USD"] == 2
+
+    # Analysis 4: 12 months ending 2022-02-28 -> months 2021-03 .. 2022-02
+    # Add two real USD observations in 2022-02 plus one filled day with a higher rate that MUST be ignored
+    conv_records = list(records) + [
+        {
+            "date": date(2022, 2, 15),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": 0.0120,
+            "is_filled": False,
+            "is_available": True,
+        },
+        {
+            "date": date(2022, 2, 16),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": 0.0150,
+            "is_filled": True,
+            "is_available": True,
+        },
+    ]
+    conv = analyze_best_usd_conversion(conv_records, end_date=date(2022, 2, 28))
+    assert len(conv["months"]) == 12
+    assert conv["months"][0]["month"] == "2021-03"
+    assert conv["months"][0]["status"] == "No real USD observations"
+    assert conv["months"][0]["best_usd"] is None
+
+    feb_2022 = conv["months"][-1]
+    assert feb_2022["month"] == "2022-02"
+    assert feb_2022["best_date"] == "2022-02-15"
+    assert abs(feb_2022["best_usd"] - 1200.0) < 1e-9
+    assert feb_2022["worst_date"] == "2022-02-10"
+    assert abs(feb_2022["worst_usd"] - 1080.0) < 1e-9
+    assert abs(feb_2022["difference_usd"] - 120.0) < 1e-9
+
+
+def test_analysis_5_and_6_cross_rate_gap_filling_and_empty_dataset():
+    """Verify USD->JPY cross-rate comparison, gap-filling stats, and empty dataset safety."""
+    records = _sample_analysis_dataset()
+
+    # Matching date 2021-01-04: JPY=1.5000, USD=0.0090 -> derived = 1.5 / 0.009 = 166.6667
+    direct_payload = {
+        "amount": 1.0,
+        "base": "USD",
+        "date": "2021-01-04",
+        "rates": {"JPY": 166.0},
+    }
+    cr = analyze_usd_jpy_cross_rate(records, direct_payload)
+    assert cr["status"] == "ok"
+    assert cr["date"] == "2021-01-04"
+    expected_derived = 1.5000 / 0.0090
+    assert abs(cr["derived_rate"] - expected_derived) < 1e-9
+    assert cr["direct_rate"] == 166.0
+    assert abs(cr["absolute_diff"] - abs(expected_derived - 166.0)) < 1e-9
+
+    # Missing matching date (2021-01-02 has filled USD and real JPY -> no matching real USD)
+    no_match = analyze_usd_jpy_cross_rate(
+        records,
+        {"base": "USD", "date": "2021-01-02", "rates": {"JPY": 150.0}},
+    )
+    assert no_match["status"] == "no_matching_date"
+    assert no_match["derived_rate"] is None
+
+    # Mocked fetch_direct_usd_jpy_rate with temporary cache directory
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        cfg = {
+            "api_base_url": "https://api.frankfurter.dev/v1",
+            "base_currency": "INR",
+            "targets": ["USD", "JPY"],
+            "use_cache": True,
+            "start_date": date(2021, 1, 1),
+            "end_date": date(2021, 1, 4),
+            "request_timeout": 10,
+            "raw_data_dir": tmp_dir,
+        }
+        api_calls = []
+
+        def fake_cross_get(url, params=None, timeout=10):
+            api_calls.append((url, params))
+            return FakeResponse(200, direct_payload)
+
+        fetched = fetch_direct_usd_jpy_rate(cfg, request_func=fake_cross_get)
+        assert fetched["rates"]["JPY"] == 166.0
+        assert len(api_calls) == 1
+        assert api_calls[0][1] == {"base": "USD", "symbols": "JPY"}
+
+        # Second call loads from cache with 0 additional HTTP requests
+        cached_again = fetch_direct_usd_jpy_rate(cfg, request_func=fake_cross_get)
+        assert cached_again == fetched
+        assert len(api_calls) == 1
+
+        # Generate report.md into temp directory
+        report_path = os.path.join(tmp_dir, "report.md")
+        report_res = generate_report(
+            records,
+            cfg,
+            output_path=report_path,
+            direct_usd_jpy_payload=direct_payload,
+        )
+        assert os.path.exists(report_res["report_path"])
+        with open(report_path, "r", encoding="utf-8") as f:
+            report_text = f.read()
+        assert "INR Strengthening and Weakening" in report_text
+        assert "Most Volatile Currency" in report_text
+        assert "Gap-Filled Calendar Days Summary" in report_text
+
+    # Analysis 6: Gap-filling stats on _sample_analysis_dataset() (12 total: 8 real, 3 filled, 1 unavailable)
+    gf = analyze_gap_filling(records)
+    assert gf["total_records"] == 12
+    assert gf["real_records"] == 8
+    assert gf["filled_records"] == 3
+    assert gf["unavailable_records"] == 1
+    assert abs(gf["filled_percentage"] - 25.0) < 1e-9
+    assert abs(gf["unavailable_percentage"] - (1 / 12 * 100)) < 1e-9
+    assert gf["total_calendar_dates"] == 5
+    assert gf["filled_calendar_dates"] == 2
+
+    # Empty dataset safety (no division-by-zero, clean report generation)
+    empty_cfg = {
+        "base_currency": "INR",
+        "targets": ["USD"],
+        "start_date": date(2021, 1, 1),
+        "end_date": date(2021, 1, 3),
+        "use_cache": False,
+        "api_base_url": "https://api.frankfurter.dev/v1",
+    }
+    empty_analyses = run_all_analyses([], empty_cfg)
+    assert empty_analyses["inr_movement"]["ranked"] == []
+    assert empty_analyses["volatility"]["most_volatile"] is None
+    assert empty_analyses["gap_filling"]["total_records"] == 0
+    assert empty_analyses["gap_filling"]["filled_percentage"] == 0.0
+    assert empty_analyses["cross_rate"]["status"] == "unavailable"
+
+
+def test_cross_year_boundary_reconciliation():
+    """
+    Verify why raw extracted count across yearly Frankfurter chunks can exceed
+    unique real observations: Jan 1 holiday rollback causes 1 prior-year date per chunk.
+    """
+    # Simulate 2 yearly chunks where 2021 includes 2020-12-31 (before start_date)
+    # and 2022 includes 2021-12-31 (already present in 2021 chunk)
+    raw_chunks = [
+        {
+            "base": "INR",
+            "rates": {
+                "2020-12-31": {"USD": 0.0135, "EUR": 0.0110},
+                "2021-12-31": {"USD": 0.0134, "EUR": 0.0118},
+            },
+        },
+        {
+            "base": "INR",
+            "rates": {
+                "2021-12-31": {"USD": 0.0134, "EUR": 0.0118},
+                "2022-01-03": {"USD": 0.0133, "EUR": 0.0117},
+            },
+        },
+    ]
+    config = {
+        "base_currency": "INR",
+        "targets": ["USD", "EUR"],
+        "start_date": date(2021, 12, 31),
+        "end_date": date(2022, 1, 3),
+    }
+
+    # Raw has 4 dates * 2 currencies = 8 entries; 2 are filtered (< 2021-12-31)
+    # and 2 are cross-year duplicates (2021-12-31), leaving 4 unique real observations
+    transformed = transform_exchange_rates(raw_chunks, config)
+    real_count = len([r for r in transformed if r["is_available"] and not r["is_filled"]])
+    filled_count = len([r for r in transformed if r["is_filled"]])
+    assert real_count == 4
+    # 2022-01-01 and 2022-01-02 are weekend gap-filled * 2 currencies = 4 filled rows
+    assert filled_count == 4
+    # 4 real + 4 filled = 8 total calendar rows (4 days * 2 currencies)
+    assert len(transformed) == 8
+
+
 def run_all_tests():
-    """Run all Part 1, Part 2, Part 3, Part 4, Part 5, and Part 6 plain-assert tests."""
+    """Run all Part 1, Part 2, Part 3, Part 4, Part 5, Part 6, and Part 7 plain-assert tests."""
     # Part 1 tests
     test_load_config_from_env()
     test_target_currencies_list()
@@ -1853,7 +2239,13 @@ def run_all_tests():
     test_data_pipeline_with_concrete_frankfurter_adapter_and_failure_handling()
     test_data_pipeline_unavailable_filled_and_loader_summary_validation()
 
-    print("All Milestone 3 Part 1, Part 2, Part 3, Part 4, Part 5 & Part 6 checks passed successfully!")
+    # Part 7 tests
+    test_analysis_1_and_2_inr_movement_ranking_and_volatility()
+    test_analysis_3_and_4_big_moves_and_best_usd_conversion()
+    test_analysis_5_and_6_cross_rate_gap_filling_and_empty_dataset()
+    test_cross_year_boundary_reconciliation()
+
+    print("All Milestone 3 Part 1, Part 2, Part 3, Part 4, Part 5, Part 6 & Part 7 checks passed successfully!")
 
 
 if __name__ == "__main__":

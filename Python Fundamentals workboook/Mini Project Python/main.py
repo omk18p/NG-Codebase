@@ -17,6 +17,7 @@ from src.pipeline import (
     ExchangeRateTransformer,
     FrankfurterExtractor,
 )
+from src.report import generate_report_from_file
 
 
 def configure_logging(log_file_path):
@@ -61,6 +62,13 @@ def main():
 
         with DataPipeline(extractor, transformer, loader) as pipeline:
             summary = pipeline.run()
+
+        load_summary = summary.get("load_summary") or {}
+        report_result = generate_report_from_file(
+            load_summary["json_path"],
+            config,
+            output_path="report.md",
+        )
     except Exception as error:
         if logging_ready:
             logger.error("Pipeline run aborted: %s", error)
@@ -76,11 +84,11 @@ def main():
     print(f"Unavailable count : {summary['unavailable_count']}")
     print(f"Rejected count    : {summary['rejected_count']}")
     print(f"Loaded count      : {summary['loaded_count']}")
-    load_summary = summary.get("load_summary") or {}
     if load_summary.get("csv_path"):
         print(f"CSV Output        : {load_summary['csv_path']}")
     if load_summary.get("json_path"):
         print(f"JSON Output       : {load_summary['json_path']}")
+    print(f"Report Output     : {report_result['report_path']}")
 
     return 0
 
