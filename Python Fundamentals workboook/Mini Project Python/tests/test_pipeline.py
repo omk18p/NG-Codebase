@@ -1,11 +1,13 @@
 """
-Tests for Milestone 3 (Parts 1 & 2): Configuration, Exceptions, and API Extraction.
+Tests for Milestone 3 (Parts 1, 2 & 3): Configuration, Extraction, and Transformation.
 
 Uses plain `assert` statements and runs directly with:
     python tests/test_pipeline.py
 """
 
+import copy
 import json
+import math
 import os
 import sys
 import tempfile
@@ -32,6 +34,19 @@ from src.extractors import (
     read_json_cache,
     validate_currencies,
     year_windows,
+)
+from src.transformers import (
+    calculate_percentage_change,
+    classify_daily_movements,
+    classify_movement,
+    deduplicate_records,
+    fill_missing_dates,
+    filter_by_date_range,
+    flatten_api_responses,
+    flatten_payload,
+    sort_records,
+    transform_exchange_rates,
+    validate_records,
 )
 
 
@@ -596,8 +611,263 @@ def test_corrupted_and_malformed_cache_handling():
         assert missing_rates_caught
 
 
+# ---------------------------------------------------------------------------
+# Milestone 3, Part 3 Tests: Data Transformation
+# ---------------------------------------------------------------------------
+
+
+def test_flatten_nested_api_responses_and_preserve_raw():
+    """Verify nested JSON flattens to expected fields without modifying raw payloads."""
+    raw_payload = {
+        "base": "INR",
+        "rates": {
+            "2021-01-04": {"USD": 0.0136, "EUR": 0.0111},
+            "2021-01-05": {"USD": 0.0137, "EUR": 0.0112},
+        },
+    }
+    raw_snapshot = copy.deepcopy(raw_payload)
+
+    records = flatten_api_responses([raw_payload])
+
+    assert raw_payload == raw_snapshot, "Original raw payload must remain unchanged."
+    assert len(records) == 4
+
+    usd_jan4 = [
+        r for r in records if r["date"] == date(2021, 1, 4) and r["target_currency"] == "USD"
+    ][0]
+    assert isinstance(usd_jan4["date"], date)
+    assert usd_jan4["base_currency"] == "INR"
+    assert usd_jan4["target_currency"] == "USD"
+    assert usd_jan4["rate"] == 0.0136
+
+
+def test_filter_date_range_start_and_end():
+    """Verify records before start_date and after end_date are excluded."""
+    records = [
+        {"date": date(2020, 12, 31), "base_currency": "INR", "target_currency": "USD", "rate": 0.0135},
+        {"date": date(2021, 1, 1), "base_currency": "INR", "target_currency": "USD", "rate": 0.0136},
+        {"date": date(2021, 1, 5), "base_currency": "INR", "target_currency": "USD", "rate": 0.0137},
+        {"date": date(2021, 1, 6), "base_currency": "INR", "target_currency": "USD", "rate": 0.0138},
+    ]
+
+    filtered = filter_by_date_range(records, date(2021, 1, 1), date(2021, 1, 5))
+    kept_dates = [r["date"] for r in filtered]
+    assert kept_dates == [date(2021, 1, 1), date(2021, 1, 5)]
+
+
+def test_validate_records_invalid_dates_currencies_and_rates():
+    """Verify invalid dates, invalid currencies, and invalid rates raise DataValidationError."""
+    # 1. Invalid date in raw payload
+    bad_date_caught = False
+    try:
+        flatten_payload({"base": "INR", "rates": {"2021-13-45": {"USD": 0.0136}}})
+    except DataValidationError:
+        bad_date_caught = True
+    assert bad_date_caught
+
+    # 2. Invalid base currency and unknown target currency
+    for bad_record in (
+        {"date": date(2021, 1, 4), "base_currency": "USD", "target_currency": "EUR", "rate": 0.8},
+        {"date": date(2021, 1, 4), "base_currency": "INR", "target_currency": "XYZ", "rate": 0.01},
+    ):
+        bad_curr_caught = False
+        try:
+            validate_records([bad_record], "INR", ["USD", "EUR"])
+        except DataValidationError:
+            bad_curr_caught = True
+        assert bad_curr_caught
+
+    # 3. Zero, negative, Boolean, string, NaN, and infinite rates
+    bad_rates = [0, 0.0, -0.0136, True, False, "0.0136", math.nan, math.inf, -math.inf, None]
+    for bad_rate in bad_rates:
+        bad_rate_record = {
+            "date": date(2021, 1, 4),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": bad_rate,
+        }
+        bad_rate_caught = False
+        try:
+            validate_records([bad_rate_record], "INR", ["USD"])
+        except DataValidationError:
+            bad_rate_caught = True
+        assert bad_rate_caught, f"Expected DataValidationError for rate={bad_rate!r}"
+
+
+def test_duplicate_identical_and_conflicting_records():
+    """Verify identical duplicates are ignored and conflicting duplicates raise DataValidationError."""
+    identical = [
+        {"date": date(2021, 1, 4), "base_currency": "INR", "target_currency": "USD", "rate": 0.0136},
+        {"date": date(2021, 1, 4), "base_currency": "INR", "target_currency": "USD", "rate": 0.0136},
+    ]
+    deduped = deduplicate_records(identical)
+    assert len(deduped) == 1
+    assert deduped[0]["rate"] == 0.0136
+
+    conflicting = [
+        {"date": date(2021, 1, 4), "base_currency": "INR", "target_currency": "USD", "rate": 0.0136},
+        {"date": date(2021, 1, 4), "base_currency": "INR", "target_currency": "USD", "rate": 0.0140},
+    ]
+    conflict_caught = False
+    try:
+        deduplicate_records(conflicting)
+    except DataValidationError:
+        conflict_caught = True
+    assert conflict_caught
+
+
+def test_gap_filling_weekends_holidays_and_leading_unavailable():
+    """Verify forward-filling after real observations and unavailable leading missing dates."""
+    # USD starts on 2021-01-01 (no leading gap), misses Sat/Sun (Jan 2-3), resumes Jan 4
+    # EUR has no rate until 2021-01-04 (so Jan 1, 2, 3 are leading missing dates)
+    records = [
+        {"date": date(2021, 1, 1), "base_currency": "INR", "target_currency": "USD", "rate": 0.0136},
+        {"date": date(2021, 1, 4), "base_currency": "INR", "target_currency": "USD", "rate": 0.0137},
+        {"date": date(2021, 1, 4), "base_currency": "INR", "target_currency": "EUR", "rate": 0.0111},
+        {"date": date(2021, 1, 6), "base_currency": "INR", "target_currency": "EUR", "rate": 0.0112},
+    ]
+
+    filled = fill_missing_dates(
+        records,
+        base_currency="INR",
+        targets=["USD", "EUR"],
+        start_date=date(2021, 1, 1),
+        end_date=date(2021, 1, 6),
+    )
+    enriched = classify_daily_movements(filled)
+
+    by_key = {(r["target_currency"], r["date"]): r for r in enriched}
+
+    # USD Jan 2 & 3 forward-filled from Jan 1 with pct_change=None and classification="Filled"
+    for missing_day in (date(2021, 1, 2), date(2021, 1, 3)):
+        row = by_key[("USD", missing_day)]
+        assert row["rate"] == 0.0136
+        assert row["is_filled"] is True
+        assert row["is_available"] is True
+        assert row["pct_change"] is None
+        assert row["classification"] == "Filled"
+        assert row["classification"] not in ("Big Move", "Notable", "Stable")
+
+    # EUR Jan 1, 2, 3 are leading missing dates -> rate=None, is_filled=False, is_available=False, Unavailable
+    for leading_day in (date(2021, 1, 1), date(2021, 1, 2), date(2021, 1, 3)):
+        row = by_key[("EUR", leading_day)]
+        assert row["rate"] is None
+        assert row["is_filled"] is False
+        assert row["is_available"] is False
+        assert row["pct_change"] is None
+        assert row["classification"] == "Unavailable"
+        assert row["classification"] not in ("Big Move", "Notable", "Stable")
+
+    # EUR Jan 4 is first real observation -> No History; Jan 5 is Filled; Jan 6 compares to Jan 4
+    assert by_key[("EUR", date(2021, 1, 4))]["classification"] == "No History"
+    assert by_key[("EUR", date(2021, 1, 4))]["pct_change"] is None
+    assert by_key[("EUR", date(2021, 1, 5))]["classification"] == "Filled"
+    assert by_key[("EUR", date(2021, 1, 5))]["rate"] == 0.0111
+    assert by_key[("EUR", date(2021, 1, 5))]["pct_change"] is None
+
+    expected_eur_jan6_pct = ((0.0112 - 0.0111) / 0.0111) * 100
+    assert abs(by_key[("EUR", date(2021, 1, 6))]["pct_change"] - expected_eur_jan6_pct) < 1e-9
+
+
+def test_percentage_change_boundaries_and_real_observation_comparison():
+    """Verify exact 0.5% / 1.0% boundaries and comparison against previous REAL rate."""
+    assert abs(calculate_percentage_change(201.0, 200.0) - 0.5) < 1e-9
+    assert abs(calculate_percentage_change(198.0, 200.0) - (-1.0)) < 1e-9
+
+    unsorted_sample = [
+        {"date": date(2021, 1, 2), "target_currency": "USD"},
+        {"date": date(2021, 1, 1), "target_currency": "USD"},
+        {"date": date(2021, 1, 1), "target_currency": "AUD"},
+    ]
+    assert [(r["date"], r["target_currency"]) for r in sort_records(unsorted_sample)] == [
+        (date(2021, 1, 1), "AUD"),
+        (date(2021, 1, 1), "USD"),
+        (date(2021, 1, 2), "USD"),
+    ]
+
+    # Exact boundary checks on classify_movement
+    assert classify_movement(None, is_filled=False, is_available=True) == "No History"
+    assert classify_movement(0.4999, is_filled=False, is_available=True) == "Stable"
+    assert classify_movement(-0.4999, is_filled=False, is_available=True) == "Stable"
+    assert classify_movement(0.5, is_filled=False, is_available=True) == "Notable"
+    assert classify_movement(-0.5, is_filled=False, is_available=True) == "Notable"
+    assert classify_movement(0.9999, is_filled=False, is_available=True) == "Notable"
+    assert classify_movement(1.0, is_filled=False, is_available=True) == "Big Move"
+    assert classify_movement(-1.0, is_filled=False, is_available=True) == "Big Move"
+    assert classify_movement(0.0, is_filled=True, is_available=True) == "Filled"
+    assert classify_movement(None, is_filled=False, is_available=False) == "Unavailable"
+
+    # Floating-point tolerance checks: slightly below 0.5% and 1.0% within 1e-9
+    assert classify_movement(0.5 - 5e-10, is_filled=False, is_available=True) == "Notable"
+    assert classify_movement(-(0.5 - 5e-10), is_filled=False, is_available=True) == "Notable"
+    assert classify_movement(1.0 - 5e-10, is_filled=False, is_available=True) == "Big Move"
+    assert classify_movement(-(1.0 - 5e-10), is_filled=False, is_available=True) == "Big Move"
+    # Outside tolerance still stays in the lower category
+    assert classify_movement(0.5 - 1e-6, is_filled=False, is_available=True) == "Stable"
+    assert classify_movement(1.0 - 1e-6, is_filled=False, is_available=True) == "Notable"
+    # IEEE-754 float expression ((1.005 - 1.000) / 1.000) * 100 -> 0.49999999999998934 -> Notable
+    float_half_pct = calculate_percentage_change(1.005, 1.000)
+    assert classify_movement(float_half_pct, is_filled=False, is_available=True) == "Notable"
+
+    # End-to-end transformation with filled gap + exact boundaries + sorting
+    raw_payloads = [
+        {
+            "base": "INR",
+            "rates": {
+                # Out-of-range before start_date (should be excluded)
+                "2020-12-31": {"USD": 199.0, "AUD": 200.0},
+                # Day 1 real: No History
+                "2021-01-01": {"USD": 200.0, "AUD": 200.0},
+                # Day 2 (2021-01-02) missing -> Filled
+                # Day 3 real: USD +0.5% exact (Notable), AUD -1.0% exact (Big Move)
+                "2021-01-03": {"USD": 201.0, "AUD": 198.0},
+                # Day 4 real: USD ~+0.2% (Stable), AUD +1.01% (Big Move)
+                "2021-01-04": {"USD": 201.402, "AUD": 200.0},
+                # Out-of-range after end_date (should be excluded)
+                "2021-01-05": {"USD": 210.0, "AUD": 210.0},
+            },
+        }
+    ]
+    config = {
+        "base_currency": "INR",
+        "targets": ["USD", "AUD"],
+        "start_date": date(2021, 1, 1),
+        "end_date": date(2021, 1, 4),
+    }
+
+    transformed = transform_exchange_rates(raw_payloads, config)
+
+    # 4 calendar days x 2 currencies = 8 records
+    assert len(transformed) == 8
+
+    # Verify exact sorting: date ascending, then target_currency ascending ("AUD" before "USD")
+    expected_order = [
+        (date(2021, 1, 1), "AUD"),
+        (date(2021, 1, 1), "USD"),
+        (date(2021, 1, 2), "AUD"),
+        (date(2021, 1, 2), "USD"),
+        (date(2021, 1, 3), "AUD"),
+        (date(2021, 1, 3), "USD"),
+        (date(2021, 1, 4), "AUD"),
+        (date(2021, 1, 4), "USD"),
+    ]
+    actual_order = [(r["date"], r["target_currency"]) for r in transformed]
+    assert actual_order == expected_order
+
+    by_key = {(r["date"], r["target_currency"]): r for r in transformed}
+    assert by_key[(date(2021, 1, 1), "USD")]["classification"] == "No History"
+    assert by_key[(date(2021, 1, 2), "USD")]["classification"] == "Filled"
+    assert by_key[(date(2021, 1, 2), "USD")]["pct_change"] is None
+    assert by_key[(date(2021, 1, 3), "USD")]["classification"] == "Notable"
+    assert abs(by_key[(date(2021, 1, 3), "USD")]["pct_change"] - 0.5) < 1e-9
+    assert by_key[(date(2021, 1, 3), "AUD")]["classification"] == "Big Move"
+    assert abs(by_key[(date(2021, 1, 3), "AUD")]["pct_change"] - (-1.0)) < 1e-9
+    assert by_key[(date(2021, 1, 4), "USD")]["classification"] == "Stable"
+    assert by_key[(date(2021, 1, 4), "AUD")]["classification"] == "Big Move"
+
+
 def run_all_tests():
-    """Run all Part 1 and Part 2 plain-assert tests."""
+    """Run all Part 1, Part 2, and Part 3 plain-assert tests."""
     # Part 1 tests
     test_load_config_from_env()
     test_target_currencies_list()
@@ -615,7 +885,15 @@ def run_all_tests():
     test_invalid_currency_catalog_and_historical_payloads()
     test_use_cache_false_bypasses_existing_cache()
 
-    print("All Milestone 3 Part 1 & Part 2 checks passed successfully!")
+    # Part 3 tests
+    test_flatten_nested_api_responses_and_preserve_raw()
+    test_filter_date_range_start_and_end()
+    test_validate_records_invalid_dates_currencies_and_rates()
+    test_duplicate_identical_and_conflicting_records()
+    test_gap_filling_weekends_holidays_and_leading_unavailable()
+    test_percentage_change_boundaries_and_real_observation_comparison()
+
+    print("All Milestone 3 Part 1, Part 2 & Part 3 checks passed successfully!")
 
 
 if __name__ == "__main__":
