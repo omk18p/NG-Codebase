@@ -1,0 +1,17 @@
+# Environment secrets and local overrides
+.env
+
+# Python bytecode and cache directories
+__pycache__/
+*.pyc
+*.pyo
+
+# Virtual environments
+.venv/
+venv/
+
+# Pipeline generated data and logs
+data/raw/
+data/processed/
+data/rejected/
+logs/*.log
