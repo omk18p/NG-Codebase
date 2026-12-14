@@ -10,11 +10,13 @@ dependency injection, private execution metrics, and context-manager support.
 from abc import ABC, abstractmethod
 from datetime import datetime
 import logging
+import os
 import time
 
+from src.exceptions import DataValidationError
 from src.extractors import extract_historical_rates
-from src.loaders import save_outputs
-from src.transformers import transform_exchange_rates
+from src.loaders import REJECTED_JSON_FILENAME, save_outputs, save_rejected_records
+from src.transformers import transform_exchange_rates_with_rejections
 
 logger = logging.getLogger(__name__)
 
@@ -67,15 +69,21 @@ class FrankfurterExtractor(BaseExtractor):
 
 
 class ExchangeRateTransformer(BaseTransformer):
-    """Concrete transformer adapter wrapping transform_exchange_rates()."""
+    """Concrete transformer adapter wrapping transform_exchange_rates_with_rejections()."""
 
     def __init__(self, config):
-        """Store configuration needed for validation, calendar filling, and classification."""
+        """Store configuration and initialize rejected records tracking."""
         self.config = config
+        self.rejected_records = []
 
     def transform(self, data):
-        """Transform raw yearly API JSON payloads into sorted, classified daily records."""
-        return transform_exchange_rates(data, self.config)
+        """Transform raw yearly API payloads, capturing rejected records with reasons."""
+        transformed_records, rejected_records = transform_exchange_rates_with_rejections(
+            data,
+            self.config,
+        )
+        self.rejected_records = rejected_records
+        return transformed_records
 
 
 class ExchangeRateLoader(BaseLoader):
@@ -86,12 +94,30 @@ class ExchangeRateLoader(BaseLoader):
         self.config = config
         self.rejected_records = rejected_records
 
-    def load(self, data):
-        """Save processed CSV/JSON outputs and optional rejected JSON records."""
+    def combine_rejected_records(self, rejected_records=None):
+        """Combine pre-configured and pipeline-captured rejected records."""
+        combined = []
+        if self.rejected_records:
+            combined.extend(self.rejected_records)
+        if rejected_records:
+            combined.extend(rejected_records)
+        return combined
+
+    def save_rejected_only(self, rejected_records):
+        """Persist rejected records without writing processed CSV/JSON outputs."""
+        rejected_path = os.path.join(
+            self.config["rejected_data_dir"],
+            REJECTED_JSON_FILENAME,
+        )
+        return save_rejected_records(rejected_records, rejected_path)
+
+    def load(self, data, rejected_records=None):
+        """Save processed CSV/JSON outputs and rejected JSON records."""
+        combined_rejected = self.combine_rejected_records(rejected_records)
         return save_outputs(
             data,
             self.config,
-            rejected_records=self.rejected_records,
+            rejected_records=combined_rejected,
         )
 
 
@@ -121,6 +147,22 @@ class ChainedTransformer(BaseTransformer):
         return current_data
 
 
+def _collect_rejected_records(transformer):
+    """Collect rejected records produced by ExchangeRateTransformer (including chained steps)."""
+    if isinstance(transformer, ChainedTransformer):
+        collected = []
+        for step in transformer.transformers:
+            collected.extend(_collect_rejected_records(step))
+        return collected
+
+    if hasattr(transformer, "rejected_records") and isinstance(
+        transformer.rejected_records, (list, tuple)
+    ):
+        return list(transformer.rejected_records)
+
+    return []
+
+
 def _count_extracted_records(extracted_data):
     """Count raw exchange-rate entries in extracted payloads (or items for generic lists)."""
     if not isinstance(extracted_data, (list, tuple)):
@@ -132,6 +174,8 @@ def _count_extracted_records(extracted_data):
             for daily_rates in item["rates"].values():
                 if isinstance(daily_rates, dict):
                     total += len(daily_rates)
+                else:
+                    total += 1
         else:
             total += 1
     return total
@@ -281,18 +325,41 @@ class DataPipeline:
             valid_count, filled_count, unavailable_count = _count_valid_and_filled(
                 transformed_data
             )
+            transformer_rejected = _collect_rejected_records(self.transformer)
             self.__metrics["valid_count"] = valid_count
             self.__metrics["filled_count"] = filled_count
             self.__metrics["unavailable_count"] = unavailable_count
             logger.info(
-                "Transformation finished: %d valid (%d forward-filled), %d unavailable.",
+                "Transformation finished: %d valid (%d forward-filled), %d unavailable, %d rejected.",
                 valid_count,
                 filled_count,
                 unavailable_count,
+                len(transformer_rejected),
             )
 
+            # Fail cleanly without false processed load if all records were rejected
+            if valid_count == 0 and len(transformer_rejected) > 0:
+                if isinstance(self.loader, ExchangeRateLoader):
+                    combined_rejected = self.loader.combine_rejected_records(
+                        transformer_rejected
+                    )
+                    self.loader.save_rejected_only(combined_rejected)
+                    self.__metrics["rejected_count"] = len(combined_rejected)
+                else:
+                    self.__metrics["rejected_count"] = len(transformer_rejected)
+                self.__metrics["loaded_count"] = 0
+                raise DataValidationError(
+                    "All extracted records were rejected; no valid records available to load."
+                )
+
             # 3. Load
-            load_summary = self.loader.load(transformed_data)
+            if isinstance(self.loader, ExchangeRateLoader):
+                load_summary = self.loader.load(
+                    transformed_data,
+                    rejected_records=transformer_rejected,
+                )
+            else:
+                load_summary = self.loader.load(transformed_data)
             loaded_count, rejected_count = _extract_loader_counts(load_summary)
 
             self.__metrics["loaded_count"] = loaded_count

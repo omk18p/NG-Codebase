@@ -46,11 +46,13 @@ def parse_iso_date(date_value):
     return parsed
 
 
-def flatten_payload(raw_payload):
+def flatten_payload_with_rejections(raw_payload):
     """
-    Flatten one nested Frankfurter JSON dictionary into a list of daily records.
+    Flatten one nested Frankfurter JSON dictionary into (flat_records, rejected_records).
 
-    Preserves the original raw_payload dictionary without modification.
+    Record-level errors (invalid date keys, non-dict date entries, invalid currency keys)
+    are captured with rejection reasons instead of aborting valid records.
+    Top-level structural errors still raise DataValidationError.
     """
     if not isinstance(raw_payload, dict):
         raise DataValidationError("Raw API payload must be a dictionary.")
@@ -65,20 +67,45 @@ def flatten_payload(raw_payload):
 
     cleaned_base = base_currency.strip().upper()
     records = []
+    rejected = []
 
     for date_key, daily_rates in rates_by_date.items():
-        parsed_date = parse_iso_date(date_key)
+        try:
+            parsed_date = parse_iso_date(date_key)
+        except DataValidationError as error:
+            rejected.append(
+                {
+                    "date": date_key,
+                    "base_currency": cleaned_base,
+                    "rates": daily_rates,
+                    "reason": str(error),
+                }
+            )
+            continue
 
         if not isinstance(daily_rates, dict):
-            raise DataValidationError(
-                f"Rates entry for '{date_key}' must be a dictionary."
+            rejected.append(
+                {
+                    "date": parsed_date,
+                    "base_currency": cleaned_base,
+                    "rates": daily_rates,
+                    "reason": f"Rates entry for '{date_key}' must be a dictionary.",
+                }
             )
+            continue
 
         for currency_code, rate_value in daily_rates.items():
             if not isinstance(currency_code, str) or not currency_code.strip():
-                raise DataValidationError(
-                    f"Invalid target currency code '{currency_code}' on '{date_key}'."
+                rejected.append(
+                    {
+                        "date": parsed_date,
+                        "base_currency": cleaned_base,
+                        "target_currency": currency_code,
+                        "rate": rate_value,
+                        "reason": f"Invalid target currency code '{currency_code}' on '{date_key}'.",
+                    }
                 )
+                continue
 
             records.append(
                 {
@@ -89,18 +116,42 @@ def flatten_payload(raw_payload):
                 }
             )
 
+    return records, rejected
+
+
+def flatten_payload(raw_payload):
+    """
+    Flatten one nested Frankfurter JSON dictionary into a list of daily records.
+
+    Preserves the original raw_payload dictionary without modification.
+    Raises DataValidationError if any entry is invalid.
+    """
+    records, rejected = flatten_payload_with_rejections(raw_payload)
+    if rejected:
+        raise DataValidationError(rejected[0]["reason"])
     return records
 
 
-def flatten_api_responses(raw_payloads):
-    """Flatten a list of raw yearly API JSON payloads into daily records."""
+def flatten_api_responses_with_rejections(raw_payloads):
+    """Flatten raw yearly JSON payloads into (flat_records, rejected_records)."""
     if not isinstance(raw_payloads, list):
         raise DataValidationError("Expected a list of raw API payload dictionaries.")
 
     all_records = []
+    all_rejected = []
     for payload in raw_payloads:
-        all_records.extend(flatten_payload(payload))
+        records, rejected = flatten_payload_with_rejections(payload)
+        all_records.extend(records)
+        all_rejected.extend(rejected)
 
+    return all_records, all_rejected
+
+
+def flatten_api_responses(raw_payloads):
+    """Flatten a list of raw yearly API JSON payloads into daily records."""
+    all_records, all_rejected = flatten_api_responses_with_rejections(raw_payloads)
+    if all_rejected:
+        raise DataValidationError(all_rejected[0]["reason"])
     return all_records
 
 
@@ -158,14 +209,37 @@ def validate_record(record, expected_base_currency, allowed_targets):
     }
 
 
-def validate_records(records, base_currency, targets):
-    """Validate all flattened records against configured base and target currencies."""
+def validate_records_with_rejections(records, base_currency, targets):
+    """
+    Validate flattened records, returning (valid_records, rejected_records).
+
+    Only DataValidationError is caught per record so unexpected programming errors
+    continue to propagate.
+    """
     allowed_targets = {code.strip().upper() for code in targets}
     validated = []
+    rejected = []
 
     for record in records:
-        validated.append(validate_record(record, base_currency, allowed_targets))
+        try:
+            validated.append(validate_record(record, base_currency, allowed_targets))
+        except DataValidationError as error:
+            if isinstance(record, dict):
+                rejected_entry = dict(record)
+            else:
+                rejected_entry = {"record": record}
+            rejected_entry["reason"] = str(error)
+            rejected.append(rejected_entry)
+            logger.warning("Rejected invalid record: %s", error)
 
+    return validated, rejected
+
+
+def validate_records(records, base_currency, targets):
+    """Validate all flattened records against configured base and target currencies."""
+    validated, rejected = validate_records_with_rejections(records, base_currency, targets)
+    if rejected:
+        raise DataValidationError(rejected[0]["reason"])
     return validated
 
 
@@ -379,6 +453,46 @@ def sort_records(records):
         records,
         key=lambda record: (record["date"], record["target_currency"]),
     )
+
+
+def transform_exchange_rates_with_rejections(raw_payloads, config):
+    """
+    Transform raw yearly API payloads while quarantining invalid records with reasons.
+
+    Returns (transformed_records, rejected_records).
+    If all records are invalid (no valid in-range observations remain), returns
+    ([], rejected_records) without inventing calendar gap-filled rows.
+    """
+    flat_records, flatten_rejected = flatten_api_responses_with_rejections(raw_payloads)
+    validated_records, validation_rejected = validate_records_with_rejections(
+        flat_records,
+        base_currency=config["base_currency"],
+        targets=config["targets"],
+    )
+    all_rejected = flatten_rejected + validation_rejected
+
+    if not validated_records:
+        return [], all_rejected
+
+    in_range_records = filter_by_date_range(
+        validated_records,
+        start_date=config["start_date"],
+        end_date=config["end_date"],
+    )
+    unique_records = deduplicate_records(in_range_records)
+
+    if not unique_records:
+        return [], all_rejected
+
+    calendar_records = fill_missing_dates(
+        unique_records,
+        base_currency=config["base_currency"],
+        targets=config["targets"],
+        start_date=config["start_date"],
+        end_date=config["end_date"],
+    )
+    classified_records = classify_daily_movements(calendar_records)
+    return sort_records(classified_records), all_rejected
 
 
 def transform_exchange_rates(raw_payloads, config):

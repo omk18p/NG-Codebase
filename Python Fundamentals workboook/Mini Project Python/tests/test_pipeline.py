@@ -64,10 +64,13 @@ from src.transformers import (
     fill_missing_dates,
     filter_by_date_range,
     flatten_api_responses,
+    flatten_api_responses_with_rejections,
     flatten_payload,
     sort_records,
     transform_exchange_rates,
+    transform_exchange_rates_with_rejections,
     validate_records,
+    validate_records_with_rejections,
 )
 from src.report import (
     analyze_best_usd_conversion,
@@ -2190,6 +2193,236 @@ def test_cross_year_boundary_reconciliation():
     assert len(transformed) == 8
 
 
+# ---------------------------------------------------------------------------
+# Milestone 5 Tests: Rejected-Record Handling and Pipeline Integration
+# ---------------------------------------------------------------------------
+
+
+def test_validate_records_with_rejections_missing_fields_currencies_and_rates():
+    """Verify record-level validation quarantines invalid rows with reasons while keeping valid rows."""
+    mixed_records = [
+        # Valid record
+        {"date": date(2021, 1, 1), "base_currency": "INR", "target_currency": "USD", "rate": 0.0136},
+        # Missing required field ('rate')
+        {"date": date(2021, 1, 1), "base_currency": "INR", "target_currency": "EUR"},
+        # Invalid target currency code
+        {"date": date(2021, 1, 1), "base_currency": "INR", "target_currency": "XYZ", "rate": 0.02},
+        # Invalid base currency
+        {"date": date(2021, 1, 1), "base_currency": "USD", "target_currency": "EUR", "rate": 0.85},
+        # Non-positive / invalid rates (0, negative, Boolean, string, NaN)
+        {"date": date(2021, 1, 2), "base_currency": "INR", "target_currency": "USD", "rate": 0},
+        {"date": date(2021, 1, 2), "base_currency": "INR", "target_currency": "EUR", "rate": -0.01},
+        {"date": date(2021, 1, 3), "base_currency": "INR", "target_currency": "USD", "rate": True},
+        {"date": date(2021, 1, 3), "base_currency": "INR", "target_currency": "EUR", "rate": "0.011"},
+        {"date": date(2021, 1, 4), "base_currency": "INR", "target_currency": "USD", "rate": math.nan},
+    ]
+
+    valid, rejected = validate_records_with_rejections(
+        mixed_records,
+        base_currency="INR",
+        targets=["USD", "EUR"],
+    )
+
+    assert len(valid) == 1
+    assert valid[0]["target_currency"] == "USD"
+    assert valid[0]["rate"] == 0.0136
+
+    assert len(rejected) == 8
+    for entry in rejected:
+        assert isinstance(entry["reason"], str) and len(entry["reason"]) > 0
+    assert "Missing required field 'rate'" in rejected[0]["reason"]
+    assert "target_currency" in rejected[1]["reason"]
+    assert "base_currency" in rejected[2]["reason"]
+
+    # Direct check of flatten_api_responses_with_rejections & transform_exchange_rates_with_rejections
+    raw_with_bad_date_and_rate = [
+        {
+            "base": "INR",
+            "rates": {
+                "2021-13-45": {"USD": 0.0136},
+                "2021-01-01": "not-a-dict",
+                "2021-01-02": {"USD": 0.0136, "": 0.5, "EUR": -1.0},
+            },
+        }
+    ]
+    flat_ok, flat_bad = flatten_api_responses_with_rejections(raw_with_bad_date_and_rate)
+    assert len(flat_ok) == 2
+    assert len(flat_bad) == 3
+
+    tr_ok, tr_bad = transform_exchange_rates_with_rejections(
+        raw_with_bad_date_and_rate,
+        {
+            "base_currency": "INR",
+            "targets": ["USD", "EUR"],
+            "start_date": date(2021, 1, 1),
+            "end_date": date(2021, 1, 2),
+        },
+    )
+    assert len(tr_bad) == 4
+    assert len([r for r in tr_ok if r["is_available"]]) == 1
+
+
+def test_pipeline_mixed_valid_and_rejected_records_saved_accurately():
+    """Verify mixed valid/invalid raw payloads quarantine bad rows and load valid rows cleanly."""
+
+    class MixedQualityExtractor(BaseExtractor):
+        def extract(self):
+            return [
+                {
+                    "base": "INR",
+                    "rates": {
+                        # Valid USD on Jan 1; invalid negative EUR and unknown XYZ on Jan 1
+                        "2021-01-01": {"USD": 0.0136, "EUR": -0.011, "XYZ": 0.5},
+                        # Invalid date key on Jan 99
+                        "2021-99-99": {"USD": 0.0137},
+                        # Valid USD & EUR on Jan 3 (Jan 2 will be filled for USD; Jan 1-2 unavailable for EUR)
+                        "2021-01-03": {"USD": 0.0138, "EUR": 0.0112},
+                    },
+                }
+            ]
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        config = {
+            "api_base_url": "https://api.frankfurter.dev/v1",
+            "base_currency": "INR",
+            "targets": ["USD", "EUR"],
+            "use_cache": True,
+            "start_date": date(2021, 1, 1),
+            "end_date": date(2021, 1, 3),
+            "request_timeout": 10,
+            "raw_data_dir": os.path.join(tmp_dir, "raw"),
+            "processed_data_dir": os.path.join(tmp_dir, "processed"),
+            "rejected_data_dir": os.path.join(tmp_dir, "rejected"),
+        }
+
+        with DataPipeline(
+            MixedQualityExtractor(),
+            ChainedTransformer([ExchangeRateTransformer(config)]),
+            ExchangeRateLoader(config),
+        ) as pipeline:
+            summary = pipeline.run()
+
+        assert summary["status"] == "success"
+        # Raw entries: 3 (Jan 1) + 1 (2021-99-99) + 2 (Jan 3) = 6
+        assert summary["extracted_count"] == 6
+        # 3 rejected (EUR -0.011, XYZ 0.5, bad date 2021-99-99)
+        assert summary["rejected_count"] == 3
+        # Valid processed rows: USD Jan 1 (real), USD Jan 2 (filled), USD Jan 3 (real), EUR Jan 3 (real) = 4
+        assert summary["valid_count"] == 4
+        assert summary["filled_count"] == 1
+        # Unavailable processed rows: EUR Jan 1, EUR Jan 2 = 2
+        assert summary["unavailable_count"] == 2
+        # Loaded processed rows = 4 valid + 2 unavailable = 6 (rejected rows excluded!)
+        assert summary["loaded_count"] == 6
+
+        # Verify rejected_records.json contains the 3 rejected records with reasons
+        rejected_path = summary["load_summary"]["rejected_path"]
+        assert os.path.exists(rejected_path)
+        with open(rejected_path, "r", encoding="utf-8") as f:
+            saved_rejected = json.load(f)
+        assert len(saved_rejected) == 3
+        for item in saved_rejected:
+            assert isinstance(item["reason"], str) and item["reason"].strip()
+
+        # Verify processed CSV/JSON exclude XYZ and negative EUR
+        with open(summary["load_summary"]["json_path"], "r", encoding="utf-8") as f:
+            saved_processed = json.load(f)
+        assert len(saved_processed) == 6
+        assert all(row["target_currency"] in ("USD", "EUR") for row in saved_processed)
+        assert all(row["rate"] is None or row["rate"] > 0 for row in saved_processed)
+
+
+def test_pipeline_all_records_rejected_fails_cleanly():
+    """Verify that when all records are invalid, rejected file is saved and pipeline fails cleanly."""
+
+    class AllBadExtractor(BaseExtractor):
+        def extract(self):
+            return [
+                {
+                    "base": "INR",
+                    "rates": {
+                        "2021-01-01": {"USD": -0.01, "XYZ": 0.5},
+                        "2021-13-45": {"USD": 0.0136},
+                    },
+                }
+            ]
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        config = {
+            "api_base_url": "https://api.frankfurter.dev/v1",
+            "base_currency": "INR",
+            "targets": ["USD", "EUR"],
+            "use_cache": True,
+            "start_date": date(2021, 1, 1),
+            "end_date": date(2021, 1, 3),
+            "request_timeout": 10,
+            "raw_data_dir": os.path.join(tmp_dir, "raw"),
+            "processed_data_dir": os.path.join(tmp_dir, "processed"),
+            "rejected_data_dir": os.path.join(tmp_dir, "rejected"),
+        }
+
+        pipeline = DataPipeline(
+            AllBadExtractor(),
+            ExchangeRateTransformer(config),
+            ExchangeRateLoader(config),
+        )
+
+        caught = False
+        try:
+            with pipeline as p:
+                p.run()
+        except DataValidationError:
+            caught = True
+
+        assert caught, "Pipeline must raise DataValidationError when all records are rejected."
+        metrics = pipeline.get_metrics()
+        assert metrics["status"] == "failed"
+        assert metrics["extracted_count"] == 3
+        assert metrics["valid_count"] == 0
+        assert metrics["filled_count"] == 0
+        assert metrics["unavailable_count"] == 0
+        assert metrics["loaded_count"] == 0
+        assert metrics["rejected_count"] == 3
+
+        # Processed CSV/JSON must NOT be written as a false successful load
+        assert not os.path.exists(os.path.join(config["processed_data_dir"], "exchange_rates.csv"))
+        assert not os.path.exists(os.path.join(config["processed_data_dir"], "exchange_rates.json"))
+
+        # Rejected records MUST still be persisted with reasons for inspection
+        rejected_file = os.path.join(config["rejected_data_dir"], "rejected_records.json")
+        assert os.path.exists(rejected_file)
+        with open(rejected_file, "r", encoding="utf-8") as f:
+            rejected_data = json.load(f)
+        assert len(rejected_data) == 3
+        assert all(entry.get("reason") for entry in rejected_data)
+
+
+def test_unexpected_programming_errors_propagate():
+    """Verify unexpected non-validation errors are never silently treated as rejected records."""
+    import src.transformers as transformers_mod
+
+    original_validate_record = transformers_mod.validate_record
+
+    def broken_validate_record(record, expected_base, allowed_targets):
+        raise RuntimeError("unexpected programming bug")
+
+    transformers_mod.validate_record = broken_validate_record
+    propagated = False
+    try:
+        validate_records_with_rejections(
+            [{"date": date(2021, 1, 1), "base_currency": "INR", "target_currency": "USD", "rate": 0.01}],
+            "INR",
+            ["USD"],
+        )
+    except RuntimeError as error:
+        propagated = True
+        assert "unexpected programming bug" in str(error)
+    finally:
+        transformers_mod.validate_record = original_validate_record
+
+    assert propagated
+
+
 def run_all_tests():
     """Run all Part 1, Part 2, Part 3, Part 4, Part 5, Part 6, and Part 7 plain-assert tests."""
     # Part 1 tests
@@ -2245,7 +2478,13 @@ def run_all_tests():
     test_analysis_5_and_6_cross_rate_gap_filling_and_empty_dataset()
     test_cross_year_boundary_reconciliation()
 
-    print("All Milestone 3 Part 1, Part 2, Part 3, Part 4, Part 5, Part 6 & Part 7 checks passed successfully!")
+    # Milestone 5 tests
+    test_validate_records_with_rejections_missing_fields_currencies_and_rates()
+    test_pipeline_mixed_valid_and_rejected_records_saved_accurately()
+    test_pipeline_all_records_rejected_fails_cleanly()
+    test_unexpected_programming_errors_propagate()
+
+    print("All Milestone 3 & Milestone 5 checks passed successfully!")
 
 
 if __name__ == "__main__":
