@@ -1,5 +1,5 @@
 """
-Tests for Milestone 3 (Parts 1, 2 & 3): Configuration, Extraction, and Transformation.
+Tests for Milestone 3 (Parts 1–4): Configuration, Extraction, Transformation, and Domain Model.
 
 Uses plain `assert` statements and runs directly with:
     python tests/test_pipeline.py
@@ -23,6 +23,7 @@ if PROJECT_ROOT not in sys.path:
 
 from src.config import load_config, parse_bool, parse_date, parse_targets, validate_config
 from src.exceptions import APIExtractionError, DataValidationError, UnknownCurrencyError
+from src.models import ExchangeRate
 from src.extractors import (
     _parse_retry_after,
     extract_historical_rates,
@@ -866,8 +867,126 @@ def test_percentage_change_boundaries_and_real_observation_comparison():
     assert by_key[(date(2021, 1, 4), "AUD")]["classification"] == "Big Move"
 
 
+# ---------------------------------------------------------------------------
+# Milestone 3, Part 4 Tests: ExchangeRate Domain Model
+# ---------------------------------------------------------------------------
+
+
+def test_exchange_rate_creation_and_invalid_inputs():
+    """Verify valid ExchangeRate creation and rejection of invalid dates/currencies."""
+    rate_from_date = ExchangeRate(date(2024, 1, 10), "usd", 0.012)
+    assert rate_from_date.date == date(2024, 1, 10)
+    assert rate_from_date.currency == "USD"
+    assert rate_from_date.rate == 0.012
+
+    rate_from_str = ExchangeRate("2024-01-10", "EUR", 0.011)
+    assert rate_from_str.date == date(2024, 1, 10)
+    assert rate_from_str.currency == "EUR"
+
+    # Invalid dates raise ValueError
+    for bad_date in (None, "", "2024-13-45", "10-01-2024", 20240110, datetime.now()):
+        caught = False
+        try:
+            ExchangeRate(bad_date, "USD", 0.012)
+        except ValueError:
+            caught = True
+        assert caught, f"Expected ValueError for invalid date {bad_date!r}"
+
+    # Invalid currencies raise ValueError
+    for bad_currency in ("", "   ", None, 123):
+        caught = False
+        try:
+            ExchangeRate(date(2024, 1, 10), bad_currency, 0.012)
+        except ValueError:
+            caught = True
+        assert caught, f"Expected ValueError for invalid currency {bad_currency!r}"
+
+
+def test_exchange_rate_property_setter_and_inverse():
+    """Verify @property rate validation, setter updates, and inverse calculation."""
+    # Invalid rates rejected on creation (including unrepresentably large integers)
+    invalid_rates = [0, 0.0, -0.012, True, False, "0.012", math.nan, math.inf, -math.inf, None, 10**1000]
+    for bad_rate in invalid_rates:
+        caught = False
+        try:
+            ExchangeRate(date(2024, 1, 10), "USD", bad_rate)
+        except ValueError:
+            caught = True
+        assert caught, f"Expected ValueError for rate {bad_rate!r}"
+
+    # Valid setter update and inverse calculation
+    fx = ExchangeRate(date(2024, 1, 10), "USD", 0.012)
+    assert abs(fx.inverse - (1.0 / 0.012)) < 1e-9
+
+    fx.rate = 0.0125
+    assert fx.rate == 0.0125
+    assert abs(fx.inverse - 80.0) < 1e-9
+
+    # Invalid setter update raises ValueError and preserves existing rate
+    setter_caught = False
+    try:
+        fx.rate = -1.0
+    except ValueError:
+        setter_caught = True
+    assert setter_caught
+    assert fx.rate == 0.0125
+
+
+def test_exchange_rate_equality_and_repr():
+    """Verify __eq__ across matching/differing fields and unrelated types, plus __repr__."""
+    base_fx = ExchangeRate(date(2024, 1, 10), "USD", 0.012)
+    same_fx = ExchangeRate("2024-01-10", "usd", 0.012)
+    diff_date = ExchangeRate(date(2024, 1, 11), "USD", 0.012)
+    diff_currency = ExchangeRate(date(2024, 1, 10), "EUR", 0.012)
+    diff_rate = ExchangeRate(date(2024, 1, 10), "USD", 0.013)
+
+    assert base_fx == same_fx
+    assert base_fx != diff_date
+    assert base_fx != diff_currency
+    assert base_fx != diff_rate
+    assert (base_fx == "ExchangeRate") is False
+    assert (base_fx == 0.012) is False
+
+    text = repr(base_fx)
+    assert "2024-01-10" in text
+    assert "USD" in text
+    assert "0.012" in text
+
+
+def test_exchange_rate_from_api_and_pct_change():
+    """Verify from_api() construction and pct_change() calculations and validation."""
+    from_api_fx = ExchangeRate.from_api("2024-01-10", "JPY", 1.75)
+    assert isinstance(from_api_fx, ExchangeRate)
+    assert from_api_fx == ExchangeRate(date(2024, 1, 10), "JPY", 1.75)
+
+    # Positive, negative, and zero percentage changes
+    assert abs(ExchangeRate.pct_change(200.0, 202.0) - 1.0) < 1e-9
+    assert abs(ExchangeRate.pct_change(200.0, 198.0) - (-1.0)) < 1e-9
+    assert ExchangeRate.pct_change(1.75, 1.75) == 0.0
+
+    # Invalid inputs rejected with ValueError
+    invalid_pairs = [
+        (0, 1.0),
+        (-1.0, 1.0),
+        (1.0, 0),
+        (1.0, -0.5),
+        (True, 1.0),
+        (1.0, False),
+        ("1.0", 1.1),
+        (math.nan, 1.0),
+        (1.0, math.inf),
+    ]
+    for old_val, new_val in invalid_pairs:
+        caught = False
+        try:
+            ExchangeRate.pct_change(old_val, new_val)
+        except ValueError:
+            caught = True
+        assert caught, f"Expected ValueError for pct_change({old_val!r}, {new_val!r})"
+
+
 def run_all_tests():
-    """Run all Part 1, Part 2, and Part 3 plain-assert tests."""
+    """Run all Part 1, Part 2, Part 3, and Part 4 plain-assert tests."""
     # Part 1 tests
     test_load_config_from_env()
     test_target_currencies_list()
@@ -893,7 +1012,13 @@ def run_all_tests():
     test_gap_filling_weekends_holidays_and_leading_unavailable()
     test_percentage_change_boundaries_and_real_observation_comparison()
 
-    print("All Milestone 3 Part 1, Part 2 & Part 3 checks passed successfully!")
+    # Part 4 tests
+    test_exchange_rate_creation_and_invalid_inputs()
+    test_exchange_rate_property_setter_and_inverse()
+    test_exchange_rate_equality_and_repr()
+    test_exchange_rate_from_api_and_pct_change()
+
+    print("All Milestone 3 Part 1, Part 2, Part 3 & Part 4 checks passed successfully!")
 
 
 if __name__ == "__main__":
