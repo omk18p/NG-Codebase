@@ -1,5 +1,5 @@
 """
-Tests for Milestone 3 (Parts 1–5): Configuration, Extraction, Transformation, Models, and Loaders.
+Tests for Milestone 3 (Parts 1–6): Configuration, Extraction, Transformation, Models, Loaders, and Pipeline.
 
 Uses plain `assert` statements and runs directly with:
     python tests/test_pipeline.py
@@ -33,6 +33,17 @@ from src.loaders import (
     save_rejected_records,
 )
 from src.models import ExchangeRate
+from src.pipeline import (
+    BaseExtractor,
+    BaseLoader,
+    BaseTransformer,
+    ChainedTransformer,
+    DataPipeline,
+    ExchangeRateLoader,
+    ExchangeRateTransformer,
+    FrankfurterExtractor,
+    _count_valid_and_filled,
+)
 from src.extractors import (
     _parse_retry_after,
     extract_historical_rates,
@@ -1469,8 +1480,332 @@ def test_loader_availability_flags_validation():
     assert prepared[1]["is_available"] is True
 
 
+# ---------------------------------------------------------------------------
+# Milestone 3, Part 6 Tests: Pipeline Architecture and Orchestration
+# ---------------------------------------------------------------------------
+
+
+def test_abstract_base_classes_cannot_be_instantiated():
+    """Verify BaseExtractor, BaseTransformer, and BaseLoader cannot be instantiated directly."""
+    for abc_class in (BaseExtractor, BaseTransformer, BaseLoader):
+        caught = False
+        try:
+            abc_class()
+        except TypeError:
+            caught = True
+        assert caught, f"{abc_class.__name__} must not be directly instantiable."
+
+
+def test_concrete_adapters_and_dependency_validation():
+    """Verify concrete adapters instantiate cleanly and invalid injections are rejected."""
+    dummy_config = _make_test_config(tempfile.gettempdir())
+    extractor = FrankfurterExtractor(dummy_config)
+    transformer = ExchangeRateTransformer(dummy_config)
+    loader = ExchangeRateLoader(dummy_config)
+
+    assert isinstance(extractor, BaseExtractor)
+    assert isinstance(transformer, BaseTransformer)
+    assert isinstance(loader, BaseLoader)
+
+    # Invalid dependency injections raise TypeError
+    invalid_combos = [
+        ("not-an-extractor", transformer, loader),
+        (extractor, "not-a-transformer", loader),
+        (extractor, transformer, "not-a-loader"),
+    ]
+    for bad_ext, bad_tr, bad_ld in invalid_combos:
+        caught = False
+        try:
+            DataPipeline(bad_ext, bad_tr, bad_ld)
+        except TypeError:
+            caught = True
+        assert caught, "DataPipeline must reject invalid injected components."
+
+    # ChainedTransformer rejects non-sequences and invalid step types
+    for bad_chain_arg in ("not-a-list", [transformer, "bad-step"]):
+        caught = False
+        try:
+            ChainedTransformer(bad_chain_arg)
+        except TypeError:
+            caught = True
+        assert caught, f"ChainedTransformer should reject {bad_chain_arg!r}"
+
+
+def test_chained_transformer_order_and_empty_sequence():
+    """Verify ChainedTransformer runs steps in sequence and handles empty lists."""
+
+    class AddTagTransformer(BaseTransformer):
+        def __init__(self, tag):
+            self.tag = tag
+
+        def transform(self, data):
+            return list(data) + [self.tag]
+
+    chained = ChainedTransformer([AddTagTransformer("first"), AddTagTransformer("second")])
+    assert isinstance(chained, BaseTransformer)
+    assert chained.transform(["start"]) == ["start", "first", "second"]
+
+    empty_chain = ChainedTransformer([])
+    sample_data = [{"id": 1}, {"id": 2}]
+    assert empty_chain.transform(sample_data) == sample_data
+
+
+def test_data_pipeline_execution_metrics_and_context_manager():
+    """Verify full extract -> transform -> load workflow, metrics, privacy, and context manager."""
+
+    class FakeExtractor(BaseExtractor):
+        def extract(self):
+            return [
+                {
+                    "base": "INR",
+                    "rates": {
+                        "2021-01-01": {"USD": 0.0136, "EUR": 0.0111},
+                        "2021-01-03": {"USD": 0.0138, "EUR": 0.0112},
+                    },
+                }
+            ]
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        config = {
+            "api_base_url": "https://api.frankfurter.dev/v1",
+            "base_currency": "INR",
+            "targets": ["USD", "EUR"],
+            "use_cache": True,
+            "start_date": date(2021, 1, 1),
+            "end_date": date(2021, 1, 3),
+            "request_timeout": 10,
+            "raw_data_dir": os.path.join(tmp_dir, "raw"),
+            "processed_data_dir": os.path.join(tmp_dir, "processed"),
+            "rejected_data_dir": os.path.join(tmp_dir, "rejected"),
+        }
+
+        extractor = FakeExtractor()
+        transformer = ChainedTransformer([ExchangeRateTransformer(config)])
+        loader = ExchangeRateLoader(config, rejected_records=[])
+
+        with DataPipeline(extractor, transformer, loader) as pipeline:
+            assert pipeline.get_metrics()["status"] == "pending"
+            summary = pipeline.run()
+
+        assert summary["status"] == "success"
+        assert summary["start_time"] is not None
+        assert summary["end_time"] is not None
+        assert summary["duration_seconds"] >= 0.0
+        # 2 dates * 2 currencies = 4 raw entries
+        assert summary["extracted_count"] == 4
+        # 3 calendar days * 2 currencies = 6 processed rows (2 filled for 2021-01-02)
+        assert summary["valid_count"] == 6
+        assert summary["filled_count"] == 2
+        assert summary["unavailable_count"] == 0
+        assert summary["rejected_count"] == 0
+        assert summary["loaded_count"] == 6
+
+        # Output files were actually written
+        assert os.path.exists(summary["load_summary"]["csv_path"])
+        assert os.path.exists(summary["load_summary"]["json_path"])
+        assert os.path.exists(summary["load_summary"]["rejected_path"])
+
+        # Private __metrics cannot be accessed directly or mutated via get_metrics()
+        metrics_copy = pipeline.get_metrics()
+        metrics_copy["status"] = "tampered"
+        assert pipeline.get_metrics()["status"] == "success"
+
+        private_attr_blocked = False
+        try:
+            _ = pipeline.__metrics
+        except AttributeError:
+            private_attr_blocked = True
+        assert private_attr_blocked
+
+
+def test_data_pipeline_with_concrete_frankfurter_adapter_and_failure_handling():
+    """Verify FrankfurterExtractor integration (mocked HTTP) and failed status + re-raise on error."""
+    catalog = {"INR": "Indian Rupee", "USD": "United States Dollar"}
+    rates_2021 = {
+        "base": "INR",
+        "rates": {"2021-01-01": {"USD": 0.0136}},
+    }
+
+    def fake_get(url, params=None, timeout=10):
+        if url.endswith("/currencies"):
+            return FakeResponse(200, catalog)
+        return FakeResponse(200, rates_2021)
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        config = {
+            "api_base_url": "https://api.frankfurter.dev/v1",
+            "base_currency": "INR",
+            "targets": ["USD"],
+            "use_cache": True,
+            "start_date": date(2021, 1, 1),
+            "end_date": date(2021, 1, 2),
+            "request_timeout": 10,
+            "raw_data_dir": os.path.join(tmp_dir, "raw"),
+            "processed_data_dir": os.path.join(tmp_dir, "processed"),
+            "rejected_data_dir": os.path.join(tmp_dir, "rejected"),
+        }
+
+        pipeline = DataPipeline(
+            FrankfurterExtractor(config, request_func=fake_get, polite_delay=0),
+            ExchangeRateTransformer(config),
+            ExchangeRateLoader(config),
+        )
+        summary = pipeline.run()
+        assert summary["status"] == "success"
+        assert summary["extracted_count"] == 1
+        assert summary["valid_count"] == 2
+        assert summary["filled_count"] == 1
+        assert summary["unavailable_count"] == 0
+        assert summary["loaded_count"] == 2
+
+    # Failure test: failing transformer sets status="failed", records duration, and re-raises original exception
+    class GoodExtractor(BaseExtractor):
+        def extract(self):
+            return [{"dummy": 1}]
+
+    class FailingTransformer(BaseTransformer):
+        def transform(self, data):
+            raise DataValidationError("simulated transformation failure")
+
+    class UnusedLoader(BaseLoader):
+        def load(self, data):
+            raise AssertionError("Loader must not run when transformation fails.")
+
+    failed_pipeline = DataPipeline(GoodExtractor(), FailingTransformer(), UnusedLoader())
+    caught_original = False
+    try:
+        with failed_pipeline as p:
+            p.run()
+    except DataValidationError as error:
+        caught_original = True
+        assert str(error) == "simulated transformation failure"
+
+    assert caught_original
+    failed_metrics = failed_pipeline.get_metrics()
+    assert failed_metrics["status"] == "failed"
+    assert failed_metrics["start_time"] is not None
+    assert failed_metrics["end_time"] is not None
+    assert failed_metrics["duration_seconds"] >= 0.0
+    assert failed_metrics["extracted_count"] == 1
+    assert failed_metrics["loaded_count"] == 0
+
+
+def test_data_pipeline_unavailable_filled_and_loader_summary_validation():
+    """
+    Verify unavailable_count, filled_count, valid_count, rejected_count, and
+    strict validation of loader summary structures and counts.
+    """
+
+    class MixedExtractor(BaseExtractor):
+        def extract(self):
+            return [
+                {
+                    "base": "INR",
+                    "rates": {
+                        "2021-01-01": {"USD": 0.0136},
+                        "2021-01-03": {"USD": 0.0138, "EUR": 0.0112},
+                    },
+                }
+            ]
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        config = {
+            "api_base_url": "https://api.frankfurter.dev/v1",
+            "base_currency": "INR",
+            "targets": ["USD", "EUR"],
+            "use_cache": True,
+            "start_date": date(2021, 1, 1),
+            "end_date": date(2021, 1, 3),
+            "request_timeout": 10,
+            "raw_data_dir": os.path.join(tmp_dir, "raw"),
+            "processed_data_dir": os.path.join(tmp_dir, "processed"),
+            "rejected_data_dir": os.path.join(tmp_dir, "rejected"),
+        }
+
+        rejected = [{"date": "2021-01-01", "rate": -1, "reason": "Negative rate"}]
+        pipeline = DataPipeline(
+            MixedExtractor(),
+            ExchangeRateTransformer(config),
+            ExchangeRateLoader(config, rejected_records=rejected),
+        )
+        summary = pipeline.run()
+
+        assert summary["status"] == "success"
+        # 3 raw rate entries (USD Jan 1, USD Jan 3, EUR Jan 3)
+        assert summary["extracted_count"] == 3
+        # USD Jan 1 (real), USD Jan 2 (filled -> valid!), USD Jan 3 (real), EUR Jan 3 (real) = 4
+        assert summary["valid_count"] == 4
+        # USD Jan 2 = 1 filled; EUR Jan 1-2 unavailable do NOT count as filled
+        assert summary["filled_count"] == 1
+        # EUR Jan 1-2 = 2 unavailable
+        assert summary["unavailable_count"] == 2
+        # All 6 rows (including the 2 unavailable rows) were passed to loader and saved
+        assert summary["loaded_count"] == 6
+        assert summary["rejected_count"] == 1
+
+        with open(summary["load_summary"]["json_path"], "r", encoding="utf-8") as f:
+            saved_rows = json.load(f)
+        assert len(saved_rows) == 6
+        assert len([r for r in saved_rows if r["classification"] == "Unavailable"]) == 2
+
+    # Invalid loader summaries and invalid counts must fail and set status="failed"
+    class SimpleExtractor(BaseExtractor):
+        def extract(self):
+            return [{"id": 1}]
+
+    class IdentityTransformer(BaseTransformer):
+        def transform(self, data):
+            return list(data)
+
+    class BadReturnLoader(BaseLoader):
+        def __init__(self, return_value):
+            self.return_value = return_value
+
+        def load(self, data):
+            return self.return_value
+
+    invalid_summaries = [
+        None,
+        [],
+        "ok",
+        {},
+        {"processed_count": 1},
+        {"rejected_count": 0},
+        {"processed_count": -1, "rejected_count": 0},
+        {"processed_count": 1, "rejected_count": -2},
+        {"processed_count": 1.5, "rejected_count": 0},
+        {"processed_count": "1", "rejected_count": 0},
+        {"processed_count": True, "rejected_count": 0},
+        {"processed_count": 1, "rejected_count": False},
+    ]
+
+    for bad_summary in invalid_summaries:
+        bad_pipeline = DataPipeline(
+            SimpleExtractor(),
+            IdentityTransformer(),
+            BadReturnLoader(bad_summary),
+        )
+        caught = False
+        try:
+            bad_pipeline.run()
+        except ValueError:
+            caught = True
+        assert caught, f"Expected ValueError for bad loader summary: {bad_summary!r}"
+
+        bad_metrics = bad_pipeline.get_metrics()
+        assert bad_metrics["status"] == "failed"
+        assert bad_metrics["start_time"] is not None
+        assert bad_metrics["end_time"] is not None
+        assert bad_metrics["duration_seconds"] >= 0.0
+
+    # Non-list/tuple input returns (0, 0, 0); generic items count as valid only
+    assert _count_valid_and_filled(None) == (0, 0, 0)
+    assert _count_valid_and_filled("invalid") == (0, 0, 0)
+    assert _count_valid_and_filled([{"id": 1}, {"id": 2}]) == (2, 0, 0)
+
+
 def run_all_tests():
-    """Run all Part 1, Part 2, Part 3, Part 4, and Part 5 plain-assert tests."""
+    """Run all Part 1, Part 2, Part 3, Part 4, Part 5, and Part 6 plain-assert tests."""
     # Part 1 tests
     test_load_config_from_env()
     test_target_currencies_list()
@@ -1510,7 +1845,15 @@ def run_all_tests():
     test_loader_inverse_rate_validation()
     test_loader_availability_flags_validation()
 
-    print("All Milestone 3 Part 1, Part 2, Part 3, Part 4 & Part 5 checks passed successfully!")
+    # Part 6 tests
+    test_abstract_base_classes_cannot_be_instantiated()
+    test_concrete_adapters_and_dependency_validation()
+    test_chained_transformer_order_and_empty_sequence()
+    test_data_pipeline_execution_metrics_and_context_manager()
+    test_data_pipeline_with_concrete_frankfurter_adapter_and_failure_handling()
+    test_data_pipeline_unavailable_filled_and_loader_summary_validation()
+
+    print("All Milestone 3 Part 1, Part 2, Part 3, Part 4, Part 5 & Part 6 checks passed successfully!")
 
 
 if __name__ == "__main__":
