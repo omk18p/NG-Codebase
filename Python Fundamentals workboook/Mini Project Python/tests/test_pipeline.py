@@ -1,11 +1,12 @@
 """
-Tests for Milestone 3 (Parts 1–4): Configuration, Extraction, Transformation, and Domain Model.
+Tests for Milestone 3 (Parts 1–5): Configuration, Extraction, Transformation, Models, and Loaders.
 
 Uses plain `assert` statements and runs directly with:
     python tests/test_pipeline.py
 """
 
 import copy
+import csv
 import json
 import math
 import os
@@ -23,6 +24,14 @@ if PROJECT_ROOT not in sys.path:
 
 from src.config import load_config, parse_bool, parse_date, parse_targets, validate_config
 from src.exceptions import APIExtractionError, DataValidationError, UnknownCurrencyError
+from src.loaders import (
+    PROCESSED_COLUMNS,
+    prepare_processed_records,
+    save_outputs,
+    save_processed_csv,
+    save_processed_json,
+    save_rejected_records,
+)
 from src.models import ExchangeRate
 from src.extractors import (
     _parse_retry_after,
@@ -985,8 +994,483 @@ def test_exchange_rate_from_api_and_pct_change():
         assert caught, f"Expected ValueError for pct_change({old_val!r}, {new_val!r})"
 
 
+# ---------------------------------------------------------------------------
+# Milestone 3, Part 5 Tests: Data Loading and Storage
+# ---------------------------------------------------------------------------
+
+
+def _sample_transformed_records():
+    """Build realistic Part 3 transformed records including real, filled, and unavailable rows."""
+    return [
+        {
+            "date": date(2021, 1, 1),
+            "base_currency": "INR",
+            "target_currency": "EUR",
+            "rate": None,
+            "is_filled": False,
+            "is_available": False,
+            "pct_change": None,
+            "classification": "Unavailable",
+        },
+        {
+            "date": date(2021, 1, 1),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": 0.0125,
+            "is_filled": False,
+            "is_available": True,
+            "pct_change": None,
+            "classification": "No History",
+        },
+        {
+            "date": date(2021, 1, 2),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": 0.0125,
+            "is_filled": True,
+            "is_available": True,
+            "pct_change": None,
+            "classification": "Filled",
+        },
+        {
+            "date": date(2021, 1, 4),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": 0.012625,
+            "is_filled": False,
+            "is_available": True,
+            "pct_change": 1.0,
+            "classification": "Big Move",
+        },
+    ]
+
+
+def test_save_processed_csv_and_json_contents_dates_and_nones():
+    """Verify CSV/JSON creation, schema columns, ISO dates, None serialization, and directory creation."""
+    records = _sample_transformed_records()
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        # Use nested nonexistent subdirectories to verify automatic directory creation
+        processed_dir = os.path.join(tmp_dir, "nested", "processed")
+        rejected_dir = os.path.join(tmp_dir, "nested", "rejected")
+        test_config = {
+            "processed_data_dir": processed_dir,
+            "rejected_data_dir": rejected_dir,
+        }
+
+        summary = save_outputs(records, test_config, rejected_records=[])
+
+        assert os.path.exists(summary["csv_path"])
+        assert os.path.exists(summary["json_path"])
+        assert os.path.exists(summary["rejected_path"])
+        assert summary["processed_count"] == 4
+        assert summary["json_count"] == 4
+        assert summary["rejected_count"] == 0
+
+        # Verify CSV contents, header order, YYYY-MM-DD dates, and None -> ""
+        with open(summary["csv_path"], "r", encoding="utf-8", newline="") as csv_file:
+            reader = csv.DictReader(csv_file)
+            assert tuple(reader.fieldnames) == PROCESSED_COLUMNS
+            csv_rows = list(reader)
+
+        assert len(csv_rows) == 4
+        # First row is 2021-01-01 EUR (Unavailable)
+        assert csv_rows[0]["date"] == "2021-01-01"
+        assert csv_rows[0]["target_currency"] == "EUR"
+        assert csv_rows[0]["rate"] == ""
+        assert csv_rows[0]["inverse_rate"] == ""
+        assert csv_rows[0]["pct_change"] == ""
+        assert csv_rows[0]["is_filled"] == "False"
+        assert csv_rows[0]["is_available"] == "False"
+        assert csv_rows[0]["classification"] == "Unavailable"
+
+        # Second row is 2021-01-01 USD (No History)
+        assert csv_rows[1]["date"] == "2021-01-01"
+        assert csv_rows[1]["target_currency"] == "USD"
+        assert abs(float(csv_rows[1]["inverse_rate"]) - 80.0) < 1e-9
+        assert csv_rows[1]["pct_change"] == ""
+
+        # Verify JSON contents, indentation, ISO dates, and None -> JSON null
+        with open(summary["json_path"], "r", encoding="utf-8") as json_file:
+            raw_json_text = json_file.read()
+            loaded_json = json.loads(raw_json_text)
+
+        assert "\n  {" in raw_json_text, "JSON should be formatted with indentation."
+        assert len(loaded_json) == 4
+        assert loaded_json[0]["date"] == "2021-01-01"
+        assert loaded_json[0]["rate"] is None
+        assert loaded_json[0]["inverse_rate"] is None
+        assert loaded_json[0]["pct_change"] is None
+        assert loaded_json[3]["date"] == "2021-01-04"
+        assert loaded_json[3]["classification"] == "Big Move"
+
+
+def test_save_rejected_records_separately():
+    """Verify rejected records are saved separately with reasons and safe JSON serialization."""
+    processed_records = _sample_transformed_records()
+    rejected_records = [
+        {
+            "date": date(2021, 1, 5),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": -0.01,
+            "reason": "Rate must be positive",
+        },
+        {
+            "date": "2021-13-45",
+            "base_currency": "INR",
+            "target_currency": "EUR",
+            "rate": math.nan,
+            "reason": "Invalid date and NaN rate",
+        },
+    ]
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        test_config = {
+            "processed_data_dir": os.path.join(tmp_dir, "processed"),
+            "rejected_data_dir": os.path.join(tmp_dir, "rejected"),
+        }
+        summary = save_outputs(processed_records, test_config, rejected_records=rejected_records)
+
+        # Processed and rejected files are strictly separate
+        assert os.path.dirname(summary["csv_path"]) != os.path.dirname(summary["rejected_path"])
+
+        with open(summary["json_path"], "r", encoding="utf-8") as f:
+            processed_data = json.load(f)
+        with open(summary["rejected_path"], "r", encoding="utf-8") as f:
+            rejected_data = json.load(f)
+
+        assert len(processed_data) == 4
+        assert len(rejected_data) == 2
+        assert rejected_data[0]["reason"] == "Rate must be positive"
+        assert rejected_data[0]["date"] == "2021-01-05"
+        assert rejected_data[1]["reason"] == "Invalid date and NaN rate"
+        assert rejected_data[1]["rate"] == "nan"
+
+
+def test_loader_empty_inputs_and_idempotency():
+    """Verify empty inputs and repeated executions without duplicate records."""
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        empty_csv = os.path.join(tmp_dir, "empty", "rates.csv")
+        empty_json = os.path.join(tmp_dir, "empty", "rates.json")
+        empty_rejected = os.path.join(tmp_dir, "empty", "rejected.json")
+
+        assert save_processed_csv([], empty_csv) == 0
+        assert save_processed_json([], empty_json) == 0
+        assert save_rejected_records([], empty_rejected) == 0
+
+        with open(empty_csv, "r", encoding="utf-8", newline="") as f:
+            reader = csv.DictReader(f)
+            assert tuple(reader.fieldnames) == PROCESSED_COLUMNS
+            assert list(reader) == []
+
+        with open(empty_json, "r", encoding="utf-8") as f:
+            assert json.load(f) == []
+        with open(empty_rejected, "r", encoding="utf-8") as f:
+            assert json.load(f) == []
+
+        # Repeated runs with identical records + an identical duplicate in input produce no duplicates
+        records = _sample_transformed_records()
+        records_with_identical_dup = records + [copy.deepcopy(records[1])]
+
+        csv_path = os.path.join(tmp_dir, "processed", "exchange_rates.csv")
+        json_path = os.path.join(tmp_dir, "processed", "exchange_rates.json")
+
+        assert save_processed_csv(records_with_identical_dup, csv_path) == 4
+        assert save_processed_csv(records, csv_path) == 4
+        assert save_processed_json(records_with_identical_dup, json_path) == 4
+        assert save_processed_json(records, json_path) == 4
+
+        with open(csv_path, "r", encoding="utf-8", newline="") as f:
+            assert len(list(csv.DictReader(f))) == 4
+        with open(json_path, "r", encoding="utf-8") as f:
+            assert len(json.load(f)) == 4
+
+
+def test_loader_invalid_inputs_conflicts_and_atomic_write_safety():
+    """Verify invalid records, conflicting duplicates, and atomic write protection on failure."""
+    records = _sample_transformed_records()
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        json_path = os.path.join(tmp_dir, "processed", "exchange_rates.json")
+        csv_path = os.path.join(tmp_dir, "processed", "exchange_rates.csv")
+        rejected_path = os.path.join(tmp_dir, "rejected", "rejected_records.json")
+
+        # Write valid baseline files first
+        assert save_processed_json(records, json_path) == 4
+        assert save_processed_csv(records, csv_path) == 4
+
+        # 1. Conflicting duplicate for same (date, base_currency, target_currency) raises DataValidationError
+        conflicting = records + [
+            {
+                "date": date(2021, 1, 1),
+                "base_currency": "INR",
+                "target_currency": "USD",
+                "rate": 0.0999,
+                "is_filled": False,
+                "is_available": True,
+                "pct_change": None,
+                "classification": "No History",
+            }
+        ]
+        conflict_caught = False
+        try:
+            save_processed_json(conflicting, json_path)
+        except DataValidationError:
+            conflict_caught = True
+        assert conflict_caught
+
+        # 2. Non-standard JSON values (NaN / Inf) in processed records raise DataValidationError
+        nan_record = [
+            {
+                "date": date(2021, 1, 1),
+                "base_currency": "INR",
+                "target_currency": "USD",
+                "rate": math.nan,
+                "is_filled": False,
+                "is_available": True,
+                "pct_change": None,
+                "classification": "No History",
+            }
+        ]
+        nan_caught = False
+        try:
+            save_processed_json(nan_record, json_path)
+        except DataValidationError:
+            nan_caught = True
+        assert nan_caught
+
+        # 3. Rejected entry missing 'reason' raises DataValidationError
+        missing_reason_caught = False
+        try:
+            save_rejected_records([{"date": "2021-01-01", "rate": -1}], rejected_path)
+        except DataValidationError:
+            missing_reason_caught = True
+        assert missing_reason_caught
+
+        # 4. Simulated write/replace failure cleans up temp file and preserves existing output
+        original_replace = os.replace
+
+        def failing_replace(src, dst):
+            raise OSError("simulated disk error")
+
+        os.replace = failing_replace
+        write_failed = False
+        try:
+            save_processed_json([], json_path)
+        except OSError:
+            write_failed = True
+        finally:
+            os.replace = original_replace
+        assert write_failed
+
+        # 5. Atomic write safety: existing valid JSON/CSV files remain untouched after failed writes
+        with open(json_path, "r", encoding="utf-8") as f:
+            assert len(json.load(f)) == 4
+        with open(csv_path, "r", encoding="utf-8", newline="") as f:
+            assert len(list(csv.DictReader(f))) == 4
+
+        # Ensure no leftover temporary .tmp_ files remain
+        leftover_temps = [
+            name for name in os.listdir(os.path.dirname(json_path)) if name.startswith(".tmp_")
+        ]
+        assert leftover_temps == []
+
+
+def test_loader_inverse_rate_validation():
+    """Verify inverse_rate validation, consistency checks, and automatic calculation."""
+    base_row = {
+        "date": date(2021, 1, 4),
+        "base_currency": "INR",
+        "target_currency": "USD",
+        "rate": 0.0125,
+        "is_filled": False,
+        "is_available": True,
+        "pct_change": None,
+        "classification": "No History",
+    }
+
+    # Invalid explicit inverse_rate values (negative, zero, bool, NaN, inf, non-numeric, inconsistent)
+    invalid_inverses = [-80.0, 0, 0.0, True, False, math.nan, math.inf, -math.inf, "80.0", 50.0]
+    for bad_inverse in invalid_inverses:
+        bad_record = dict(base_row)
+        bad_record["inverse_rate"] = bad_inverse
+        caught = False
+        try:
+            prepare_processed_records([bad_record])
+        except DataValidationError:
+            caught = True
+        assert caught, f"Expected DataValidationError for inverse_rate={bad_inverse!r}"
+
+    # rate=None with a non-None inverse_rate must raise DataValidationError
+    unavailable_with_inverse = {
+        "date": date(2021, 1, 1),
+        "base_currency": "INR",
+        "target_currency": "EUR",
+        "rate": None,
+        "inverse_rate": 80.0,
+        "is_filled": False,
+        "is_available": False,
+        "pct_change": None,
+        "classification": "Unavailable",
+    }
+    caught_unavail_inv = False
+    try:
+        prepare_processed_records([unavailable_with_inverse])
+    except DataValidationError:
+        caught_unavail_inv = True
+    assert caught_unavail_inv
+
+    # Correct explicit inverse_rate passes
+    with_valid_inverse = dict(base_row)
+    with_valid_inverse["inverse_rate"] = 80.0
+    prepared_explicit = prepare_processed_records([with_valid_inverse])
+    assert abs(prepared_explicit[0]["inverse_rate"] - 80.0) < 1e-9
+
+    # Automatically calculated inverse_rate when not supplied
+    prepared_auto = prepare_processed_records([base_row])
+    assert abs(prepared_auto[0]["inverse_rate"] - 80.0) < 1e-9
+
+    # Subnormal tiny rate (5e-324) causes 1.0 / rate to overflow -> DataValidationError
+    overflow_row = dict(base_row)
+    overflow_row["rate"] = 5e-324
+    overflow_caught = False
+    try:
+        prepare_processed_records([overflow_row])
+    except DataValidationError:
+        overflow_caught = True
+    assert overflow_caught, "Expected DataValidationError when calculated inverse overflows."
+
+
+def test_loader_availability_flags_validation():
+    """Verify availability and filled flag consistency rules in prepare_processed_records."""
+    invalid_flag_records = [
+        # rate=None with is_available=True
+        {
+            "date": date(2021, 1, 1),
+            "base_currency": "INR",
+            "target_currency": "EUR",
+            "rate": None,
+            "is_filled": False,
+            "is_available": True,
+            "pct_change": None,
+            "classification": "Unavailable",
+        },
+        # Available rate with is_available=False
+        {
+            "date": date(2021, 1, 4),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": 0.0125,
+            "is_filled": False,
+            "is_available": False,
+            "pct_change": None,
+            "classification": "No History",
+        },
+        # Filled record with is_available=False
+        {
+            "date": date(2021, 1, 2),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": 0.0125,
+            "is_filled": True,
+            "is_available": False,
+            "pct_change": None,
+            "classification": "Filled",
+        },
+        # Unavailable record incorrectly marked as filled
+        {
+            "date": date(2021, 1, 1),
+            "base_currency": "INR",
+            "target_currency": "EUR",
+            "rate": None,
+            "is_filled": True,
+            "is_available": False,
+            "pct_change": None,
+            "classification": "Unavailable",
+        },
+    ]
+
+    for bad_record in invalid_flag_records:
+        caught = False
+        try:
+            prepare_processed_records([bad_record])
+        except DataValidationError:
+            caught = True
+        assert caught, f"Expected DataValidationError for flags in {bad_record!r}"
+
+    # Non-Boolean values (0, 1, "True") must be rejected for both is_filled and is_available
+    for bad_bool in (0, 1, "True"):
+        bad_filled_row = {
+            "date": date(2021, 1, 4),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": 0.0125,
+            "is_filled": bad_bool,
+            "is_available": True,
+            "pct_change": None,
+            "classification": "No History",
+        }
+        filled_bool_caught = False
+        try:
+            prepare_processed_records([bad_filled_row])
+        except DataValidationError:
+            filled_bool_caught = True
+        assert filled_bool_caught, f"Expected DataValidationError for is_filled={bad_bool!r}"
+
+        bad_avail_row = {
+            "date": date(2021, 1, 4),
+            "base_currency": "INR",
+            "target_currency": "USD",
+            "rate": 0.0125,
+            "is_filled": False,
+            "is_available": bad_bool,
+            "pct_change": None,
+            "classification": "No History",
+        }
+        avail_bool_caught = False
+        try:
+            prepare_processed_records([bad_avail_row])
+        except DataValidationError:
+            avail_bool_caught = True
+        assert avail_bool_caught, f"Expected DataValidationError for is_available={bad_bool!r}"
+
+    # Valid filled record and valid leading unavailable record pass
+    valid_filled = {
+        "date": date(2021, 1, 2),
+        "base_currency": "INR",
+        "target_currency": "USD",
+        "rate": 0.0125,
+        "is_filled": True,
+        "is_available": True,
+        "pct_change": None,
+        "classification": "Filled",
+    }
+    valid_unavailable = {
+        "date": date(2021, 1, 1),
+        "base_currency": "INR",
+        "target_currency": "EUR",
+        "rate": None,
+        "is_filled": False,
+        "is_available": False,
+        "pct_change": None,
+        "classification": "Unavailable",
+    }
+
+    prepared = prepare_processed_records([valid_filled, valid_unavailable])
+    assert len(prepared) == 2
+    assert prepared[0]["classification"] == "Unavailable"
+    assert prepared[0]["inverse_rate"] is None
+    assert prepared[0]["is_filled"] is False
+    assert prepared[0]["is_available"] is False
+    assert prepared[1]["classification"] == "Filled"
+    assert abs(prepared[1]["inverse_rate"] - 80.0) < 1e-9
+    assert prepared[1]["is_filled"] is True
+    assert prepared[1]["is_available"] is True
+
+
 def run_all_tests():
-    """Run all Part 1, Part 2, Part 3, and Part 4 plain-assert tests."""
+    """Run all Part 1, Part 2, Part 3, Part 4, and Part 5 plain-assert tests."""
     # Part 1 tests
     test_load_config_from_env()
     test_target_currencies_list()
@@ -1018,7 +1502,15 @@ def run_all_tests():
     test_exchange_rate_equality_and_repr()
     test_exchange_rate_from_api_and_pct_change()
 
-    print("All Milestone 3 Part 1, Part 2, Part 3 & Part 4 checks passed successfully!")
+    # Part 5 tests
+    test_save_processed_csv_and_json_contents_dates_and_nones()
+    test_save_rejected_records_separately()
+    test_loader_empty_inputs_and_idempotency()
+    test_loader_invalid_inputs_conflicts_and_atomic_write_safety()
+    test_loader_inverse_rate_validation()
+    test_loader_availability_flags_validation()
+
+    print("All Milestone 3 Part 1, Part 2, Part 3, Part 4 & Part 5 checks passed successfully!")
 
 
 if __name__ == "__main__":
