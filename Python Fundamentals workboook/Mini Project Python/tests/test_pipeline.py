@@ -114,7 +114,29 @@ def test_use_cache_boolean():
     config = load_config()
 
     assert type(config["use_cache"]) is bool, "use_cache must be a bool."
-    assert config["use_cache"] is True
+
+    original_use_cache = os.environ.get("USE_CACHE")
+    try:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            for raw_flag, expected_bool in (("true", True), ("false", False)):
+                temp_env_path = os.path.join(tmp_dir, f".env.{raw_flag}")
+                with open(temp_env_path, "w", encoding="utf-8") as env_file:
+                    env_file.write(
+                        "API_BASE_URL=https://api.frankfurter.dev/v1\n"
+                        "BASE_CURRENCY=INR\n"
+                        "TARGETS=USD,EUR,GBP,JPY,AUD,SGD\n"
+                        "START_DATE=2021-01-01\n"
+                        f"USE_CACHE={raw_flag}\n"
+                        "REQUEST_TIMEOUT=10\n"
+                    )
+                os.environ.pop("USE_CACHE", None)
+                loaded = load_config(env_path=temp_env_path)
+                assert loaded["use_cache"] is expected_bool
+    finally:
+        if original_use_cache is None:
+            os.environ.pop("USE_CACHE", None)
+        else:
+            os.environ["USE_CACHE"] = original_use_cache
 
     assert parse_bool("true") is True
     assert parse_bool("FALSE") is False
