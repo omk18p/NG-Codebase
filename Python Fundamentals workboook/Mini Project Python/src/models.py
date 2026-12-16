@@ -38,19 +38,13 @@ def _validate_currency(value):
 
 
 def _validate_rate(value, label="rate"):
-    """Validate that a rate is numeric (not Boolean), representable as a finite float, and > 0."""
+    """Validate that a rate is numeric (not Boolean), finite, and > 0."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(
             f"Invalid {label} '{value}': must be a finite positive number (not Boolean)."
         )
 
-    try:
-        numeric_value = float(value)
-    except OverflowError as error:
-        raise ValueError(
-            f"Invalid {label}: numeric value is too large to represent as a float."
-        ) from error
-
+    numeric_value = float(value)
     if not math.isfinite(numeric_value) or numeric_value <= 0:
         raise ValueError(
             f"Invalid {label} '{value}': must be a finite positive number (not Boolean)."

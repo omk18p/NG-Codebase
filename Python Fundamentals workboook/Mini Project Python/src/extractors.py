@@ -167,89 +167,66 @@ def fetch_with_retry(
     max_attempts = len(retry_delays) + 1
 
     for attempt in range(max_attempts):
+        retry_reason = None
+        wait_seconds = retry_delays[attempt] if attempt < len(retry_delays) else 0
+        exhausted_error = None
+
         try:
             response = http_get(url, params=params, timeout=timeout)
         except requests.exceptions.RequestException as error:
-            if attempt < len(retry_delays):
-                wait_seconds = retry_delays[attempt]
-                logger.warning(
-                    "Network error on attempt %d/%d for %s: %s. Retrying in %ss.",
-                    attempt + 1,
-                    max_attempts,
-                    url,
-                    error,
-                    wait_seconds,
-                )
-                time.sleep(wait_seconds)
-                continue
-            raise APIExtractionError(
-                f"API request failed after {max_attempts} attempts for {url}: {error}"
-            ) from error
+            retry_reason = f"Network error for {url}: {error}"
+            exhausted_error = error
+        else:
+            status_code = response.status_code
 
-        status_code = response.status_code
+            if status_code == 200:
+                try:
+                    data = response.json()
+                except ValueError as error:
+                    raise APIExtractionError(
+                        f"Malformed JSON response from {url}: {error}"
+                    ) from error
 
-        if status_code == 200:
-            try:
-                data = response.json()
-            except ValueError as error:
-                raise APIExtractionError(
-                    f"Malformed JSON response from {url}: {error}"
-                ) from error
+                if not isinstance(data, dict) or len(data) == 0:
+                    raise APIExtractionError(
+                        f"Empty or unexpected JSON payload from {url}."
+                    )
 
-            if not isinstance(data, dict) or len(data) == 0:
-                raise APIExtractionError(
-                    f"Empty or unexpected JSON payload from {url}."
-                )
+                if polite_delay > 0:
+                    time.sleep(polite_delay)
 
-            if polite_delay > 0:
-                time.sleep(polite_delay)
+                return data
 
-            return data
-
-        if status_code == 429:
-            if attempt < len(retry_delays):
-                retry_after_header = response.headers.get("Retry-After")
+            if status_code == 429:
                 wait_seconds = _parse_retry_after(
-                    retry_after_header, retry_delays[attempt]
+                    response.headers.get("Retry-After"), wait_seconds
                 )
-                logger.warning(
-                    "HTTP 429 rate limit received on attempt %d/%d for %s. Waiting %ss.",
-                    attempt + 1,
-                    max_attempts,
-                    url,
-                    wait_seconds,
+                retry_reason = f"HTTP 429 rate limit received for {url}"
+            elif 500 <= status_code < 600:
+                retry_reason = f"Server error HTTP {status_code} for {url}"
+            else:
+                detail = _extract_error_detail(response)
+                logger.error("Non-retryable API error HTTP %d for %s: %s", status_code, url, detail)
+                raise APIExtractionError(
+                    f"API error HTTP {status_code} for {url}: {detail}"
                 )
-                time.sleep(wait_seconds)
-                continue
-            raise APIExtractionError(
-                f"HTTP 429 rate limit exceeded after {max_attempts} attempts for {url}."
+
+        if attempt < len(retry_delays):
+            logger.warning(
+                "%s (attempt %d/%d). Retrying in %ss.",
+                retry_reason,
+                attempt + 1,
+                max_attempts,
+                wait_seconds,
             )
+            time.sleep(wait_seconds)
+            continue
 
-        if 500 <= status_code < 600:
-            if attempt < len(retry_delays):
-                wait_seconds = retry_delays[attempt]
-                logger.warning(
-                    "Server error HTTP %d on attempt %d/%d for %s. Retrying in %ss.",
-                    status_code,
-                    attempt + 1,
-                    max_attempts,
-                    url,
-                    wait_seconds,
-                )
-                time.sleep(wait_seconds)
-                continue
+        if exhausted_error is not None:
             raise APIExtractionError(
-                f"Server error HTTP {status_code} after {max_attempts} attempts for {url}."
-            )
-
-        # Non-retryable 4xx or unexpected status code
-        detail = _extract_error_detail(response)
-        logger.error("Non-retryable API error HTTP %d for %s: %s", status_code, url, detail)
-        raise APIExtractionError(
-            f"API error HTTP {status_code} for {url}: {detail}"
-        )
-
-    raise APIExtractionError(f"API request failed for {url}.")
+                f"API request failed after {max_attempts} attempts for {url}: {exhausted_error}"
+            ) from exhausted_error
+        raise APIExtractionError(f"{retry_reason} after {max_attempts} attempts.")
 
 
 def get_currencies_cache_path(raw_data_dir):
@@ -339,10 +316,10 @@ def validate_currencies(targets, catalog, base_currency=None):
 
 def _validate_historical_payload(data, source_description):
     """
-    Validate the nested Frankfurter historical response structure without transforming it.
+    Validate top-level Frankfurter historical payload structure without transforming it.
 
-    Ensures base is a non-empty string, rates is a dict keyed by YYYY-MM-DD dates,
-    and each date maps non-empty currency codes to finite positive numeric rates.
+    Ensures the payload is a dictionary containing a non-empty 'base' string and a
+    'rates' dictionary; individual date/rate validation happens in transformers.py.
     """
     if not isinstance(data, dict):
         raise APIExtractionError(
@@ -360,43 +337,6 @@ def _validate_historical_payload(data, source_description):
         raise APIExtractionError(
             f"Malformed historical payload from {source_description}: 'rates' must be a dictionary."
         )
-
-    for date_key, daily_rates in rates.items():
-        if not isinstance(date_key, str) or len(date_key) != 10:
-            raise APIExtractionError(
-                f"Malformed historical payload from {source_description}: invalid date key '{date_key}'."
-            )
-        try:
-            parsed_date = datetime.strptime(date_key, "%Y-%m-%d")
-        except ValueError as error:
-            raise APIExtractionError(
-                f"Malformed historical payload from {source_description}: invalid ISO date '{date_key}'."
-            ) from error
-        if parsed_date.strftime("%Y-%m-%d") != date_key:
-            raise APIExtractionError(
-                f"Malformed historical payload from {source_description}: date key '{date_key}' must match YYYY-MM-DD."
-            )
-
-        if not isinstance(daily_rates, dict):
-            raise APIExtractionError(
-                f"Malformed historical payload from {source_description}: rates for '{date_key}' must be a dictionary."
-            )
-
-        for currency_code, rate_value in daily_rates.items():
-            if not isinstance(currency_code, str) or not currency_code.strip():
-                raise APIExtractionError(
-                    f"Malformed historical payload from {source_description}: currency code on '{date_key}' must be a non-empty string."
-                )
-
-            if (
-                isinstance(rate_value, bool)
-                or not isinstance(rate_value, (int, float))
-                or not math.isfinite(rate_value)
-                or rate_value <= 0
-            ):
-                raise APIExtractionError(
-                    f"Malformed historical payload from {source_description}: rate for '{currency_code}' on '{date_key}' must be a finite positive number."
-                )
 
 
 def fetch_historical_year(

@@ -129,7 +129,7 @@ def analyze_volatility(records):
     all_currencies = set()
 
     for record in records:
-        if not isinstance(record, dict) or "target_currency" not in record:
+        if "target_currency" not in record:
             continue
         currency = record["target_currency"]
         all_currencies.add(currency)
@@ -188,41 +188,29 @@ def analyze_big_moves_per_year(records):
 
     Excludes filled and unavailable records and derives the year from each record's date.
     """
-    currencies = set()
     years = set()
     counts = {}
 
     for record in records:
-        if not isinstance(record, dict) or "target_currency" not in record or "date" not in record:
+        if "target_currency" not in record or "date" not in record:
             continue
         currency = record["target_currency"]
-        rec_date = _to_date(record["date"])
-        year = rec_date.year
-
-        currencies.add(currency)
+        year = _to_date(record["date"]).year
         years.add(year)
 
-        if currency not in counts:
-            counts[currency] = {}
-        if year not in counts[currency]:
-            counts[currency][year] = 0
-
+        currency_counts = counts.setdefault(currency, {})
         if _is_real_observation(record) and record.get("classification") == "Big Move":
-            counts[currency][year] += 1
+            currency_counts[year] = currency_counts.get(year, 0) + 1
 
-    sorted_currencies = sorted(currencies)
+    sorted_currencies = sorted(counts)
     sorted_years = sorted(years)
 
     matrix = {}
     totals = {}
     for currency in sorted_currencies:
-        matrix[currency] = {}
-        total = 0
-        for year in sorted_years:
-            val = counts.get(currency, {}).get(year, 0)
-            matrix[currency][year] = val
-            total += val
-        totals[currency] = total
+        row_counts = {year: counts[currency].get(year, 0) for year in sorted_years}
+        matrix[currency] = row_counts
+        totals[currency] = sum(row_counts.values())
 
     return {
         "currencies": sorted_currencies,
@@ -241,16 +229,14 @@ def analyze_best_usd_conversion(records, end_date, amount_inr=CONVERSION_AMOUNT_
     """
     end_dt = _to_date(end_date)
     months_list = []
+    usd_by_month = {}
     for offset in range(11, -1, -1):
         yr, mo = _subtract_calendar_months(end_dt.year, end_dt.month, offset)
-        months_list.append(f"{yr:04d}-{mo:02d}")
-
-    window_start_year, window_start_month = _subtract_calendar_months(end_dt.year, end_dt.month, 11)
-    window_start = datetime.date(window_start_year, window_start_month, 1)
-
-    usd_by_month = {}
-    for month_key in months_list:
+        month_key = f"{yr:04d}-{mo:02d}"
+        months_list.append(month_key)
         usd_by_month[month_key] = []
+
+    window_start = datetime.date.fromisoformat(f"{months_list[0]}-01")
 
     for record in records:
         if not _is_real_observation(record):
@@ -355,6 +341,21 @@ def fetch_direct_usd_jpy_rate(config, comparison_date=None, request_func=None, p
     return payload
 
 
+def _cross_rate_error(status, reason, date_str=None, usd_per_inr=None, jpy_per_inr=None, direct_rate=None):
+    """Build a consistent cross-rate result dictionary when comparison cannot complete."""
+    return {
+        "status": status,
+        "reason": reason,
+        "date": date_str,
+        "usd_per_inr": usd_per_inr,
+        "jpy_per_inr": jpy_per_inr,
+        "derived_rate": None,
+        "direct_rate": direct_rate,
+        "absolute_diff": None,
+        "pct_diff": None,
+    }
+
+
 def analyze_usd_jpy_cross_rate(records, direct_payload):
     """
     Analysis 5: Compute USD->JPY cross rate from INR data and compare on the same date.
@@ -363,53 +364,29 @@ def analyze_usd_jpy_cross_rate(records, direct_payload):
     Never substitutes an unrelated date if a matching real observation is unavailable.
     """
     if not isinstance(direct_payload, dict) or "date" not in direct_payload:
-        return {
-            "status": "unavailable",
-            "reason": "Direct USD->JPY API payload is missing or invalid.",
-            "date": None,
-            "usd_per_inr": None,
-            "jpy_per_inr": None,
-            "derived_rate": None,
-            "direct_rate": None,
-            "absolute_diff": None,
-            "pct_diff": None,
-        }
+        return _cross_rate_error("unavailable", "Direct USD->JPY API payload is missing or invalid.")
 
     rates_dict = direct_payload.get("rates")
-    if not isinstance(rates_dict, dict) or "JPY" not in rates_dict or rates_dict["JPY"] is None:
-        return {
-            "status": "unavailable",
-            "reason": "Direct USD->JPY API payload is missing JPY rate.",
-            "date": str(direct_payload["date"]),
-            "usd_per_inr": None,
-            "jpy_per_inr": None,
-            "derived_rate": None,
-            "direct_rate": None,
-            "absolute_diff": None,
-            "pct_diff": None,
-        }
+    if not isinstance(rates_dict, dict) or rates_dict.get("JPY") is None:
+        return _cross_rate_error(
+            "unavailable",
+            "Direct USD->JPY API payload is missing JPY rate.",
+            date_str=str(direct_payload["date"]),
+        )
 
     target_date = _to_date(direct_payload["date"])
     direct_rate = float(rates_dict["JPY"])
     if direct_rate <= 0:
-        return {
-            "status": "unavailable",
-            "reason": "Direct USD->JPY rate must be positive.",
-            "date": target_date.isoformat(),
-            "usd_per_inr": None,
-            "jpy_per_inr": None,
-            "derived_rate": None,
-            "direct_rate": None,
-            "absolute_diff": None,
-            "pct_diff": None,
-        }
+        return _cross_rate_error(
+            "unavailable",
+            "Direct USD->JPY rate must be positive.",
+            date_str=target_date.isoformat(),
+        )
 
     usd_per_inr = None
     jpy_per_inr = None
     for record in records:
-        if not _is_real_observation(record):
-            continue
-        if _to_date(record["date"]) != target_date:
+        if not _is_real_observation(record) or _to_date(record["date"]) != target_date:
             continue
         if record["target_currency"] == "USD":
             usd_per_inr = float(record["rate"])
@@ -417,19 +394,14 @@ def analyze_usd_jpy_cross_rate(records, direct_payload):
             jpy_per_inr = float(record["rate"])
 
     if usd_per_inr is None or jpy_per_inr is None or usd_per_inr <= 0:
-        return {
-            "status": "no_matching_date",
-            "reason": (
-                f"Missing real USD or JPY INR-based observation on {target_date.isoformat()}."
-            ),
-            "date": target_date.isoformat(),
-            "usd_per_inr": usd_per_inr,
-            "jpy_per_inr": jpy_per_inr,
-            "derived_rate": None,
-            "direct_rate": direct_rate,
-            "absolute_diff": None,
-            "pct_diff": None,
-        }
+        return _cross_rate_error(
+            "no_matching_date",
+            f"Missing real USD or JPY INR-based observation on {target_date.isoformat()}.",
+            date_str=target_date.isoformat(),
+            usd_per_inr=usd_per_inr,
+            jpy_per_inr=jpy_per_inr,
+            direct_rate=direct_rate,
+        )
 
     derived_rate = jpy_per_inr / usd_per_inr
     absolute_diff = abs(derived_rate - direct_rate)
@@ -464,10 +436,8 @@ def analyze_gap_filling(records):
     dates_with_filled = set()
 
     for record in records:
-        if not isinstance(record, dict):
-            continue
-        if "date" in record:
-            rec_date = _to_date(record["date"])
+        rec_date = _to_date(record["date"]) if "date" in record else None
+        if rec_date is not None:
             all_dates.add(rec_date)
 
         is_available = record.get("is_available", record.get("rate") is not None)
@@ -477,8 +447,8 @@ def analyze_gap_filling(records):
             unavailable_records += 1
         elif is_filled:
             filled_records += 1
-            if "date" in record:
-                dates_with_filled.add(_to_date(record["date"]))
+            if rec_date is not None:
+                dates_with_filled.add(rec_date)
         else:
             real_records += 1
 

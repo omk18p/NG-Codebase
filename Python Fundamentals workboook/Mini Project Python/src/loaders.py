@@ -9,6 +9,7 @@ and deduplication by (date, base_currency, target_currency).
 
 import csv
 import datetime
+import io
 import json
 import logging
 import math
@@ -57,28 +58,15 @@ def _format_iso_date(value):
     )
 
 
-def _validate_optional_finite_float(value, field_name):
+def _validate_optional_number(value, field_name):
     """Validate an optional numeric field (allowing None, rejecting bool/NaN/inf)."""
     if value is None:
         return None
-
     if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise DataValidationError(
-            f"Invalid numeric field '{field_name}': {value!r}."
-        )
-
-    try:
-        numeric_value = float(value)
-    except OverflowError as error:
-        raise DataValidationError(
-            f"Numeric overflow in field '{field_name}': value too large."
-        ) from error
-
+        raise DataValidationError(f"Invalid numeric field '{field_name}': {value!r}.")
+    numeric_value = float(value)
     if not math.isfinite(numeric_value):
-        raise DataValidationError(
-            f"Non-finite number in field '{field_name}': {value!r}."
-        )
-
+        raise DataValidationError(f"Non-finite number in field '{field_name}': {value!r}.")
     return numeric_value
 
 
@@ -89,9 +77,7 @@ def _normalize_processed_record(record):
 
     for required_field in ("date", "base_currency", "target_currency"):
         if required_field not in record:
-            raise DataValidationError(
-                f"Processed record missing required field '{required_field}'."
-            )
+            raise DataValidationError(f"Processed record missing required field '{required_field}'.")
 
     date_str = _format_iso_date(record["date"])
 
@@ -102,72 +88,24 @@ def _normalize_processed_record(record):
     if not isinstance(target_currency, str) or not target_currency.strip():
         raise DataValidationError("Processed record has invalid 'target_currency'.")
 
-    cleaned_base = base_currency.strip().upper()
-    cleaned_target = target_currency.strip().upper()
-
-    rate = _validate_optional_finite_float(record.get("rate"), "rate")
+    rate = _validate_optional_number(record.get("rate"), "rate")
     if rate is not None and rate <= 0:
-        raise DataValidationError(
-            f"Processed record rate must be positive when available; got {rate}."
-        )
+        raise DataValidationError(f"Processed record rate must be positive; got {rate}.")
 
-    supplied_inverse = _validate_optional_finite_float(
-        record.get("inverse_rate"), "inverse_rate"
-    )
-    if supplied_inverse is not None and supplied_inverse <= 0:
-        raise DataValidationError(
-            f"Processed record 'inverse_rate' must be strictly positive; got {supplied_inverse}."
-        )
-
-    if rate is None:
-        if supplied_inverse is not None:
-            raise DataValidationError(
-                "Processed record cannot specify a non-None 'inverse_rate' when 'rate' is None."
-            )
-        inverse_rate = None
-    else:
-        expected_inverse = 1.0 / rate
-        if not math.isfinite(expected_inverse):
-            raise DataValidationError(
-                f"Calculated 'inverse_rate' is not finite for rate {rate}."
-            )
-        if supplied_inverse is not None and not math.isclose(
-            supplied_inverse, expected_inverse, rel_tol=1e-9, abs_tol=1e-12
-        ):
-            raise DataValidationError(
-                f"Inconsistent 'inverse_rate' ({supplied_inverse}) for rate {rate}; "
-                f"expected approximately {expected_inverse}."
-            )
-        inverse_rate = expected_inverse
+    inverse_rate = (1.0 / rate) if rate is not None else None
+    if inverse_rate is not None and not math.isfinite(inverse_rate):
+        raise DataValidationError(f"Calculated 'inverse_rate' is not finite for rate {rate}.")
 
     is_filled = record.get("is_filled", False)
-    if not isinstance(is_filled, bool):
-        raise DataValidationError(
-            f"Processed record 'is_filled' must be a Boolean; got {is_filled!r}."
-        )
-
     is_available = record.get("is_available", rate is not None)
-    if not isinstance(is_available, bool):
-        raise DataValidationError(
-            f"Processed record 'is_available' must be a Boolean; got {is_available!r}."
-        )
+    if not isinstance(is_filled, bool) or not isinstance(is_available, bool):
+        raise DataValidationError("'is_filled' and 'is_available' must be Booleans.")
+    if rate is None and (is_available or is_filled):
+        raise DataValidationError("Unavailable record (rate=None) cannot have is_available or is_filled True.")
+    if rate is not None and not is_available:
+        raise DataValidationError("Available record must have is_available=True.")
 
-    if rate is None:
-        if is_available:
-            raise DataValidationError(
-                "Inconsistent availability flags: 'is_available' must be False when 'rate' is None."
-            )
-        if is_filled:
-            raise DataValidationError(
-                "Inconsistent availability flags: 'is_filled' must be False when 'rate' is None."
-            )
-    else:
-        if not is_available:
-            raise DataValidationError(
-                "Inconsistent availability flags: 'is_available' must be True when 'rate' is available."
-            )
-
-    pct_change = _validate_optional_finite_float(record.get("pct_change"), "pct_change")
+    pct_change = _validate_optional_number(record.get("pct_change"), "pct_change")
 
     classification = record.get("classification", "")
     if not isinstance(classification, str) or not classification.strip():
@@ -175,8 +113,8 @@ def _normalize_processed_record(record):
 
     return {
         "date": date_str,
-        "base_currency": cleaned_base,
-        "target_currency": cleaned_target,
+        "base_currency": base_currency.strip().upper(),
+        "target_currency": target_currency.strip().upper(),
         "rate": rate,
         "inverse_rate": inverse_rate,
         "is_filled": is_filled,
@@ -221,9 +159,9 @@ def prepare_processed_records(records):
     return sorted(unique_records, key=lambda row: (row["date"], row["target_currency"]))
 
 
-def _atomic_write_text(output_path, write_callback, newline=None):
+def _atomic_write_text(output_path, text_content, newline=None):
     """
-    Write file content safely to a temporary file and atomically replace output_path.
+    Write text content safely to a temporary file and atomically replace output_path.
 
     Ensures parent directories exist and cleans up temporary files if writing fails.
     """
@@ -245,7 +183,7 @@ def _atomic_write_text(output_path, write_callback, newline=None):
             delete=False,
         ) as temp_file:
             temp_path = temp_file.name
-            write_callback(temp_file)
+            temp_file.write(text_content)
             temp_file.flush()
 
         os.replace(temp_path, output_path)
@@ -266,17 +204,17 @@ def save_processed_csv(records, output_path):
     """
     prepared = prepare_processed_records(records)
 
-    def _write_csv(file_handle):
-        writer = csv.DictWriter(file_handle, fieldnames=PROCESSED_COLUMNS)
-        writer.writeheader()
-        for row in prepared:
-            csv_row = {}
-            for column in PROCESSED_COLUMNS:
-                value = row[column]
-                csv_row[column] = "" if value is None else value
-            writer.writerow(csv_row)
+    csv_buffer = io.StringIO()
+    writer = csv.DictWriter(csv_buffer, fieldnames=PROCESSED_COLUMNS)
+    writer.writeheader()
+    for row in prepared:
+        csv_row = {}
+        for column in PROCESSED_COLUMNS:
+            value = row[column]
+            csv_row[column] = "" if value is None else value
+        writer.writerow(csv_row)
 
-    _atomic_write_text(output_path, _write_csv, newline="")
+    _atomic_write_text(output_path, csv_buffer.getvalue(), newline="")
     logger.info("Saved %d processed records to CSV: %s", len(prepared), output_path)
     return len(prepared)
 
@@ -288,11 +226,8 @@ def save_processed_json(records, output_path):
     Returns the number of unique rows written.
     """
     prepared = prepare_processed_records(records)
-
-    def _write_json(file_handle):
-        json.dump(prepared, file_handle, indent=2, allow_nan=False)
-
-    _atomic_write_text(output_path, _write_json)
+    json_text = json.dumps(prepared, indent=2, allow_nan=False)
+    _atomic_write_text(output_path, json_text)
     logger.info("Saved %d processed records to JSON: %s", len(prepared), output_path)
     return len(prepared)
 
@@ -337,10 +272,8 @@ def save_rejected_records(rejected_records, output_path):
         safe_entry = _make_json_safe(entry)
         sanitized.append(safe_entry)
 
-    def _write_rejected(file_handle):
-        json.dump(sanitized, file_handle, indent=2, allow_nan=False)
-
-    _atomic_write_text(output_path, _write_rejected)
+    json_text = json.dumps(sanitized, indent=2, allow_nan=False)
+    _atomic_write_text(output_path, json_text)
     logger.info("Saved %d rejected records to JSON: %s", len(sanitized), output_path)
     return len(sanitized)
 

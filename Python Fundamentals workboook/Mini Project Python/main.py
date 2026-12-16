@@ -48,13 +48,11 @@ def configure_logging(log_file_path):
 
 def main():
     """Run the Currency Exchange Rate Tracker ETL pipeline and return an exit code."""
-    logging_ready = False
     logger = logging.getLogger(__name__)
 
     try:
         config = load_config()
         configure_logging(config["log_file"])
-        logging_ready = True
 
         extractor = FrankfurterExtractor(config)
         transformer = ExchangeRateTransformer(config)
@@ -70,8 +68,7 @@ def main():
             output_path="report.md",
         )
     except Exception as error:
-        if logging_ready:
-            logger.error("Pipeline run aborted: %s", error)
+        logger.error("Pipeline run aborted: %s", error)
         print(f"Pipeline execution failed: {error}")
         return 1
 

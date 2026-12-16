@@ -14,9 +14,9 @@ import os
 import time
 
 from src.exceptions import DataValidationError
-from src.extractors import extract_historical_rates
+from src.extractors import POLITE_DELAY_SECONDS, extract_historical_rates
 from src.loaders import REJECTED_JSON_FILENAME, save_outputs, save_rejected_records
-from src.transformers import transform_exchange_rates_with_rejections
+from src.transformers import transform_exchange_rates
 
 logger = logging.getLogger(__name__)
 
@@ -52,24 +52,19 @@ class FrankfurterExtractor(BaseExtractor):
         """Store configuration and optional HTTP request function/delay for testing."""
         self.config = config
         self.request_func = request_func
-        self.polite_delay = polite_delay
+        self.polite_delay = POLITE_DELAY_SECONDS if polite_delay is None else polite_delay
 
     def extract(self):
         """Extract raw yearly Frankfurter API JSON payloads using config."""
-        if self.polite_delay is not None:
-            return extract_historical_rates(
-                self.config,
-                request_func=self.request_func,
-                polite_delay=self.polite_delay,
-            )
         return extract_historical_rates(
             self.config,
             request_func=self.request_func,
+            polite_delay=self.polite_delay,
         )
 
 
 class ExchangeRateTransformer(BaseTransformer):
-    """Concrete transformer adapter wrapping transform_exchange_rates_with_rejections()."""
+    """Concrete transformer adapter wrapping transform_exchange_rates()."""
 
     def __init__(self, config):
         """Store configuration and initialize rejected records tracking."""
@@ -78,7 +73,7 @@ class ExchangeRateTransformer(BaseTransformer):
 
     def transform(self, data):
         """Transform raw yearly API payloads, capturing rejected records with reasons."""
-        transformed_records, rejected_records = transform_exchange_rates_with_rejections(
+        transformed_records, rejected_records = transform_exchange_rates(
             data,
             self.config,
         )
@@ -92,32 +87,25 @@ class ExchangeRateLoader(BaseLoader):
     def __init__(self, config, rejected_records=None):
         """Store configuration and optional rejected records list."""
         self.config = config
-        self.rejected_records = rejected_records
-
-    def combine_rejected_records(self, rejected_records=None):
-        """Combine pre-configured and pipeline-captured rejected records."""
-        combined = []
-        if self.rejected_records:
-            combined.extend(self.rejected_records)
-        if rejected_records:
-            combined.extend(rejected_records)
-        return combined
+        self.rejected_records = list(rejected_records) if rejected_records else []
 
     def save_rejected_only(self, rejected_records):
         """Persist rejected records without writing processed CSV/JSON outputs."""
+        combined = self.rejected_records + (list(rejected_records) if rejected_records else [])
         rejected_path = os.path.join(
             self.config["rejected_data_dir"],
             REJECTED_JSON_FILENAME,
         )
-        return save_rejected_records(rejected_records, rejected_path)
+        save_rejected_records(combined, rejected_path)
+        return len(combined)
 
     def load(self, data, rejected_records=None):
         """Save processed CSV/JSON outputs and rejected JSON records."""
-        combined_rejected = self.combine_rejected_records(rejected_records)
+        combined = self.rejected_records + (list(rejected_records) if rejected_records else [])
         return save_outputs(
             data,
             self.config,
-            rejected_records=combined_rejected,
+            rejected_records=combined,
         )
 
 
@@ -154,17 +142,11 @@ def _collect_rejected_records(transformer):
         for step in transformer.transformers:
             collected.extend(_collect_rejected_records(step))
         return collected
-
-    if hasattr(transformer, "rejected_records") and isinstance(
-        transformer.rejected_records, (list, tuple)
-    ):
-        return list(transformer.rejected_records)
-
-    return []
+    return list(getattr(transformer, "rejected_records", []))
 
 
 def _count_extracted_records(extracted_data):
-    """Count raw exchange-rate entries in extracted payloads (or items for generic lists)."""
+    """Count raw exchange-rate entries in extracted payloads."""
     if not isinstance(extracted_data, (list, tuple)):
         return 1 if extracted_data is not None else 0
 
@@ -172,23 +154,14 @@ def _count_extracted_records(extracted_data):
     for item in extracted_data:
         if isinstance(item, dict) and isinstance(item.get("rates"), dict):
             for daily_rates in item["rates"].values():
-                if isinstance(daily_rates, dict):
-                    total += len(daily_rates)
-                else:
-                    total += 1
+                total += len(daily_rates) if isinstance(daily_rates, dict) else 1
         else:
             total += 1
     return total
 
 
-def _count_valid_and_filled(transformed_data):
-    """
-    Count valid (is_available=True), filled (is_filled=True), and unavailable
-    (is_available=False) records in transformed output.
-
-    Filled records count as valid because they hold an available rate;
-    unavailable records never count as valid or filled.
-    """
+def _count_transformed_records(transformed_data):
+    """Count (valid, filled, unavailable) records in transformed output."""
     if not isinstance(transformed_data, (list, tuple)):
         return 0, 0, 0
 
@@ -197,49 +170,30 @@ def _count_valid_and_filled(transformed_data):
     unavailable_count = 0
 
     for row in transformed_data:
-        if isinstance(row, dict) and ("is_available" in row or "rate" in row):
-            is_available = row.get("is_available", row.get("rate") is not None)
+        if isinstance(row, dict) and not row.get("is_available", row.get("rate") is not None):
+            unavailable_count += 1
         else:
-            is_available = True
-
-        if is_available:
             valid_count += 1
             if isinstance(row, dict) and row.get("is_filled") is True:
                 filled_count += 1
-        else:
-            unavailable_count += 1
 
     return valid_count, filled_count, unavailable_count
 
 
-def _validate_non_negative_int(value, field_name):
-    """Validate that a loader summary count is a non-negative int (not bool/float/str)."""
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        raise ValueError(
-            f"Invalid loader summary '{field_name}': expected non-negative integer, got {value!r}."
-        )
-    return value
-
-
-def _extract_loader_counts(load_summary):
-    """Validate loader summary dictionary and return (loaded_count, rejected_count)."""
-    if not isinstance(load_summary, dict):
-        raise ValueError(
-            f"Invalid loader summary: expected dict, got {type(load_summary).__name__}."
-        )
-
-    if "processed_count" not in load_summary:
-        raise ValueError("Invalid loader summary: missing 'processed_count'.")
-    if "rejected_count" not in load_summary:
-        raise ValueError("Invalid loader summary: missing 'rejected_count'.")
-
-    loaded_count = _validate_non_negative_int(
-        load_summary["processed_count"], "processed_count"
-    )
-    rejected_count = _validate_non_negative_int(
-        load_summary["rejected_count"], "rejected_count"
-    )
-    return loaded_count, rejected_count
+def _create_initial_metrics(status="pending", start_time=None):
+    """Build a fresh pipeline execution metrics dictionary."""
+    return {
+        "status": status,
+        "start_time": start_time,
+        "end_time": None,
+        "duration_seconds": 0.0,
+        "extracted_count": 0,
+        "valid_count": 0,
+        "rejected_count": 0,
+        "filled_count": 0,
+        "unavailable_count": 0,
+        "loaded_count": 0,
+    }
 
 
 class DataPipeline:
@@ -263,18 +217,7 @@ class DataPipeline:
         self.extractor = extractor
         self.transformer = transformer
         self.loader = loader
-        self.__metrics = {
-            "status": "pending",
-            "start_time": None,
-            "end_time": None,
-            "duration_seconds": 0.0,
-            "extracted_count": 0,
-            "valid_count": 0,
-            "rejected_count": 0,
-            "filled_count": 0,
-            "unavailable_count": 0,
-            "loaded_count": 0,
-        }
+        self.__metrics = _create_initial_metrics()
 
     def get_metrics(self):
         """Return a read-only copy of private pipeline execution metrics."""
@@ -300,16 +243,10 @@ class DataPipeline:
     def run(self):
         """Execute the full ETL workflow, track metrics, and return an execution summary."""
         perf_start = time.perf_counter()
-        self.__metrics["status"] = "running"
-        self.__metrics["start_time"] = datetime.now().isoformat()
-        self.__metrics["end_time"] = None
-        self.__metrics["duration_seconds"] = 0.0
-        self.__metrics["extracted_count"] = 0
-        self.__metrics["valid_count"] = 0
-        self.__metrics["rejected_count"] = 0
-        self.__metrics["filled_count"] = 0
-        self.__metrics["unavailable_count"] = 0
-        self.__metrics["loaded_count"] = 0
+        self.__metrics = _create_initial_metrics(
+            status="running",
+            start_time=datetime.now().isoformat(),
+        )
 
         logger.info("Starting Currency Exchange Rate Tracker pipeline.")
 
@@ -322,7 +259,7 @@ class DataPipeline:
 
             # 2. Transform
             transformed_data = self.transformer.transform(raw_data)
-            valid_count, filled_count, unavailable_count = _count_valid_and_filled(
+            valid_count, filled_count, unavailable_count = _count_transformed_records(
                 transformed_data
             )
             transformer_rejected = _collect_rejected_records(self.transformer)
@@ -340,11 +277,9 @@ class DataPipeline:
             # Fail cleanly without false processed load if all records were rejected
             if valid_count == 0 and len(transformer_rejected) > 0:
                 if isinstance(self.loader, ExchangeRateLoader):
-                    combined_rejected = self.loader.combine_rejected_records(
+                    self.__metrics["rejected_count"] = self.loader.save_rejected_only(
                         transformer_rejected
                     )
-                    self.loader.save_rejected_only(combined_rejected)
-                    self.__metrics["rejected_count"] = len(combined_rejected)
                 else:
                     self.__metrics["rejected_count"] = len(transformer_rejected)
                 self.__metrics["loaded_count"] = 0
@@ -360,7 +295,12 @@ class DataPipeline:
                 )
             else:
                 load_summary = self.loader.load(transformed_data)
-            loaded_count, rejected_count = _extract_loader_counts(load_summary)
+
+            if not isinstance(load_summary, dict) or "processed_count" not in load_summary:
+                raise ValueError("Loader must return a summary dictionary with 'processed_count'.")
+
+            loaded_count = load_summary["processed_count"]
+            rejected_count = load_summary.get("rejected_count", len(transformer_rejected))
 
             self.__metrics["loaded_count"] = loaded_count
             self.__metrics["rejected_count"] = rejected_count

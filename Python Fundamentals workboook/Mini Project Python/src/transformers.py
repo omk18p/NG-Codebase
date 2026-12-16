@@ -46,13 +46,13 @@ def parse_iso_date(date_value):
     return parsed
 
 
-def flatten_payload_with_rejections(raw_payload):
+def flatten_payload(raw_payload):
     """
     Flatten one nested Frankfurter JSON dictionary into (flat_records, rejected_records).
 
-    Record-level errors (invalid date keys, non-dict date entries, invalid currency keys)
-    are captured with rejection reasons instead of aborting valid records.
-    Top-level structural errors still raise DataValidationError.
+    Preserves the original raw_payload dictionary without modification. Record-level
+    errors are captured with rejection reasons; top-level structural errors raise
+    DataValidationError.
     """
     if not isinstance(raw_payload, dict):
         raise DataValidationError("Raw API payload must be a dictionary.")
@@ -119,20 +119,7 @@ def flatten_payload_with_rejections(raw_payload):
     return records, rejected
 
 
-def flatten_payload(raw_payload):
-    """
-    Flatten one nested Frankfurter JSON dictionary into a list of daily records.
-
-    Preserves the original raw_payload dictionary without modification.
-    Raises DataValidationError if any entry is invalid.
-    """
-    records, rejected = flatten_payload_with_rejections(raw_payload)
-    if rejected:
-        raise DataValidationError(rejected[0]["reason"])
-    return records
-
-
-def flatten_api_responses_with_rejections(raw_payloads):
+def flatten_api_responses(raw_payloads):
     """Flatten raw yearly JSON payloads into (flat_records, rejected_records)."""
     if not isinstance(raw_payloads, list):
         raise DataValidationError("Expected a list of raw API payload dictionaries.")
@@ -140,19 +127,11 @@ def flatten_api_responses_with_rejections(raw_payloads):
     all_records = []
     all_rejected = []
     for payload in raw_payloads:
-        records, rejected = flatten_payload_with_rejections(payload)
+        records, rejected = flatten_payload(payload)
         all_records.extend(records)
         all_rejected.extend(rejected)
 
     return all_records, all_rejected
-
-
-def flatten_api_responses(raw_payloads):
-    """Flatten a list of raw yearly API JSON payloads into daily records."""
-    all_records, all_rejected = flatten_api_responses_with_rejections(raw_payloads)
-    if all_rejected:
-        raise DataValidationError(all_rejected[0]["reason"])
-    return all_records
 
 
 def validate_record(record, expected_base_currency, allowed_targets):
@@ -209,12 +188,12 @@ def validate_record(record, expected_base_currency, allowed_targets):
     }
 
 
-def validate_records_with_rejections(records, base_currency, targets):
+def validate_records(records, base_currency, targets):
     """
     Validate flattened records, returning (valid_records, rejected_records).
 
-    Only DataValidationError is caught per record so unexpected programming errors
-    continue to propagate.
+    Invalid records are quarantined with a 'reason' field instead of aborting
+    valid records; unexpected programming errors continue to propagate.
     """
     allowed_targets = {code.strip().upper() for code in targets}
     validated = []
@@ -233,14 +212,6 @@ def validate_records_with_rejections(records, base_currency, targets):
             logger.warning("Rejected invalid record: %s", error)
 
     return validated, rejected
-
-
-def validate_records(records, base_currency, targets):
-    """Validate all flattened records against configured base and target currencies."""
-    validated, rejected = validate_records_with_rejections(records, base_currency, targets)
-    if rejected:
-        raise DataValidationError(rejected[0]["reason"])
-    return validated
 
 
 def filter_by_date_range(records, start_date, end_date):
@@ -333,40 +304,29 @@ def fill_missing_dates(records, base_currency, targets, start_date, end_date):
             if cal_date in currency_observations:
                 rate = currency_observations[cal_date]
                 last_real_rate = rate
-                filled_records.append(
-                    {
-                        "date": cal_date,
-                        "base_currency": base_currency,
-                        "target_currency": currency,
-                        "rate": rate,
-                        "is_filled": False,
-                        "is_available": True,
-                    }
-                )
+                is_filled = False
+                is_available = True
             elif last_real_rate is not None:
-                filled_records.append(
-                    {
-                        "date": cal_date,
-                        "base_currency": base_currency,
-                        "target_currency": currency,
-                        "rate": last_real_rate,
-                        "is_filled": True,
-                        "is_available": True,
-                    }
-                )
+                rate = last_real_rate
+                is_filled = True
+                is_available = True
             else:
                 # Leading missing date before any real observation: never invent a rate,
                 # and keep is_filled=False because no previous rate was copied forward
-                filled_records.append(
-                    {
-                        "date": cal_date,
-                        "base_currency": base_currency,
-                        "target_currency": currency,
-                        "rate": None,
-                        "is_filled": False,
-                        "is_available": False,
-                    }
-                )
+                rate = None
+                is_filled = False
+                is_available = False
+
+            filled_records.append(
+                {
+                    "date": cal_date,
+                    "base_currency": base_currency,
+                    "target_currency": currency,
+                    "rate": rate,
+                    "is_filled": is_filled,
+                    "is_available": is_available,
+                }
+            )
 
     return filled_records
 
@@ -417,29 +377,29 @@ def classify_daily_movements(records):
 
         for row in ordered_rows:
             enriched = dict(row)
-            is_available = enriched.get("is_available", enriched.get("rate") is not None)
+            is_available = (
+                bool(enriched.get("is_available", True))
+                and enriched.get("rate") is not None
+            )
             is_filled = enriched.get("is_filled", False)
+            has_real_rate = is_available and not is_filled
 
-            if not is_available or enriched.get("rate") is None:
-                enriched["pct_change"] = None
-                enriched["classification"] = "Unavailable"
-            elif is_filled:
-                enriched["pct_change"] = None
-                enriched["classification"] = "Filled"
+            if has_real_rate and previous_real_rate is not None:
+                pct_change = calculate_percentage_change(
+                    enriched["rate"], previous_real_rate
+                )
             else:
-                if previous_real_rate is None:
-                    enriched["pct_change"] = None
-                    enriched["classification"] = "No History"
-                else:
-                    pct_change = calculate_percentage_change(
-                        enriched["rate"], previous_real_rate
-                    )
-                    enriched["pct_change"] = pct_change
-                    enriched["classification"] = classify_movement(
-                        pct_change, is_filled=False, is_available=True
-                    )
+                pct_change = None
 
-                # Update previous_real_rate ONLY on real trading-day observations
+            enriched["pct_change"] = pct_change
+            enriched["classification"] = classify_movement(
+                pct_change,
+                is_filled=is_filled,
+                is_available=is_available,
+            )
+
+            # Update previous_real_rate ONLY on real trading-day observations
+            if has_real_rate:
                 previous_real_rate = enriched["rate"]
 
             enriched_records.append(enriched)
@@ -455,24 +415,20 @@ def sort_records(records):
     )
 
 
-def transform_exchange_rates_with_rejections(raw_payloads, config):
+def transform_exchange_rates(raw_payloads, config):
     """
-    Transform raw yearly API payloads while quarantining invalid records with reasons.
+    Run the full transformation workflow on raw yearly API payloads.
 
-    Returns (transformed_records, rejected_records).
-    If all records are invalid (no valid in-range observations remain), returns
-    ([], rejected_records) without inventing calendar gap-filled rows.
+    Returns (transformed_records, rejected_records). If no valid in-range
+    observations remain, returns ([], rejected_records) without inventing filled rows.
     """
-    flat_records, flatten_rejected = flatten_api_responses_with_rejections(raw_payloads)
-    validated_records, validation_rejected = validate_records_with_rejections(
+    flat_records, flatten_rejected = flatten_api_responses(raw_payloads)
+    validated_records, validation_rejected = validate_records(
         flat_records,
         base_currency=config["base_currency"],
         targets=config["targets"],
     )
     all_rejected = flatten_rejected + validation_rejected
-
-    if not validated_records:
-        return [], all_rejected
 
     in_range_records = filter_by_date_range(
         validated_records,
@@ -493,32 +449,3 @@ def transform_exchange_rates_with_rejections(raw_payloads, config):
     )
     classified_records = classify_daily_movements(calendar_records)
     return sort_records(classified_records), all_rejected
-
-
-def transform_exchange_rates(raw_payloads, config):
-    """
-    Run the full Part 3 transformation workflow on raw yearly API payloads.
-
-    Returns a sorted list of normalized, gap-filled, and classified daily dictionaries.
-    """
-    flat_records = flatten_api_responses(raw_payloads)
-    validated_records = validate_records(
-        flat_records,
-        base_currency=config["base_currency"],
-        targets=config["targets"],
-    )
-    in_range_records = filter_by_date_range(
-        validated_records,
-        start_date=config["start_date"],
-        end_date=config["end_date"],
-    )
-    unique_records = deduplicate_records(in_range_records)
-    calendar_records = fill_missing_dates(
-        unique_records,
-        base_currency=config["base_currency"],
-        targets=config["targets"],
-        start_date=config["start_date"],
-        end_date=config["end_date"],
-    )
-    classified_records = classify_daily_movements(calendar_records)
-    return sort_records(classified_records)
