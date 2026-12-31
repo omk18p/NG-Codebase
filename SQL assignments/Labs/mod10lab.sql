@@ -1,0 +1,489 @@
+MODULE 10
+
+WINDOW FUNCTIONS & ANALYTICAL SQL
+
+Task 1 – Customer lifetime order total
+Display every order together with the customer's total order 
+amount using SUM(OrderAmount) OVER (PARTITION BY
+CustomerID). Keep every order row in the output.
+
+SELECT * ,
+sum(o.orderamount) OVER(PARTITION by c.Customerid) as total
+from Customers c 
+inner join 
+orders o 
+on c.Customerid=o.Customerid;
+
+
+Task 2 – Number each customer's orders
+Use ROW_NUMBER() to number each customer's orders from oldest to newest. 
+Use OrderID as a tie-breaker when dates are the
+same.
+
+SELECT * ,
+ROW_NUMBER() over(PARTITION by customerid order by orderdate,orderid) as rnk
+from orders;
+
+
+Task 3 – Compare ranking functions
+Rank all orders from highest to lowest amount using ROW_NUMBER(), 
+RANK(), and DENSE_RANK(). Include repeated order
+amounts in your test data or create a tie deliberately. 
+Explain the different rank results.
+
+
+SELECT *,
+       ROW_NUMBER() OVER (ORDER BY OrderAmount DESC ) AS rn_rank,
+
+       RANK() OVER (ORDER BY OrderAmount DESC ) AS rnk,
+
+       DENSE_RANK() OVER ( ORDER BY OrderAmount DESC) AS dense_rnk
+
+FROM Orders;
+
+Task 4 – Spending buckets
+Use NTILE(3) to divide orders into three approximately equal
+ spending groups, ordered by OrderAmount descending.
+ 
+select *,
+ntile(3) over(order by OrderAmount desc) as goups
+from orders;
+ 
+ 
+ Task 5 – Previous month's product sales
+For every product and month in MonthlySales,
+ display the previous available month's SalesAmount using LAG().
+ 
+select * ,
+lag(salesAmount) over(PARTITION by productid order by salesmonth) as prev
+from MonthlySales;
+
+ 
+Task 6 – Next month's product sales
+Use LEAD() to show the next available month's sales for each product.
+
+select *,
+lead(salesamount) over(partition by productid order by salesmonth) as nextp
+from MonthlySales;
+
+Task 7 – First and last order amount
+Display the first and final order amount for each customer using 
+FIRST_VALUE() and LAST_VALUE(). For LAST_VALUE(),
+specify ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING.
+
+select *,
+FIRST_VALUE(o.orderamount) over(partition by c.Customerid order by orderdate rows BETWEEN UNBOUNDED PRECEDING and CURRENT row )as fv,
+LAST_VALUE(o.OrderAmount) over(partition by c.Customerid order by orderdate rows BETWEEN CURRENT row and UNBOUNDED FOLLOWING) as lv
+from Customers c 
+inner join 
+orders o 
+on c.Customerid=o.Customerid;
+
+
+
+Task 8 – Running total by product
+Calculate a cumulative monthly sales total for each product.
+ Use SUM() OVER with PARTITION BY ProductID, ORDER BY
+SalesMonth, and an explicit ROWS frame.
+
+
+select ProductID,salesmonth,SalesAmount,
+sum(salesamount) over(partition by productid 
+order by salesmonth
+rows BETWEEN UNBOUNDED PRECEDING and CURRENT row) as running_sum
+from MonthlySales;
+
+Task 9 – Three-month moving average
+Calculate a three-row moving average of monthly sales for each product 
+using ROWS BETWEEN 2 PRECEDING AND CURRENT
+ROW. Explain why the first two rows may average fewer than three records.
+
+select productid,SalesAmount,salesmonth,
+avg(salesamount) over(partition by productid order by salesmonth
+rows BETWEEN 1 PRECEDING and 1 FOLLOWING)as moving_avg
+from MonthlySales;
+
+
+select productid,SalesAmount,salesmonth,
+avg(salesamount) over(partition by productid order by salesmonth
+rows BETWEEN 2 PRECEDING and CURRENT row)as moving_avg
+from MonthlySales;
+
+Task 10 – Month-over-month company sales
+First aggregate MonthlySales by month in a CTE. Then use LAG() to d
+isplay previous-month company sales, absolute change, and
+percentage change. Protect the calculation from division by zero using
+NULLIF().
+ 
+with cte as(
+select 
+month(salesmonth) as monthno,
+sum(salesamount) as sales_per_month
+from monthlysales
+GROUP by month(salesmonth),year(salesmonth)
+)
+,
+cte2 as(
+select 
+monthno,sales_per_month,
+lag(sales_per_month) over(order by monthno) as prev
+from cte
+)
+select * ,
+(sales_per_month-prev) as absolute_change,
+((sales_per_month-prev)/nullif(prev,0) )*100 as per_change
+from cte2 ;
+ 
+ 
+Task 11 – Product ranking
+Calculate total sales by product and rank products from highest to 
+lowest sales. Return product name, category, total sales, and rank.
+
+with cte as(
+select p.productid,p.productname,p.category,
+sum(oi.quantity*oi.unitprice)as total_sales
+from products p 
+inner join 
+OrderItems oi 
+on p.productid=oi.productid
+group by  p.productid 
+)
+select *,
+rank() over(partition by category order by total_sales desc )as rnk
+from cte ;
+
+
+Task 12 – Customer ranking
+Calculate total order spend by customer and rank customers. 
+Customers with the same spend should receive the same rank.
+
+with cte as (
+select o.Customerid ,
+sum(oi.quantity*oi.unitprice)as salespercust
+from orders as o 
+inner join 
+orderitems oi 
+on o.orderid=oi.orderid
+group by o.Customerid
+)
+select * ,
+DENSE_RANK() over(order by salespercust desc) as rnk
+from cte;
+
+Task 13 – Vendor performance
+Join Vendors, Products, and OrderItems to calculate sales
+ generated by each vendor. Rank vendors by total sales and display vendor
+name, city, total sales, and rank.
+
+with cte as(
+select v.Vendorname,v.city,
+sum(oi.quantity*oi.unitprice) as totalsales
+from vendors v
+inner join 
+products p 
+on v.Vendorid=p.Vendorid 
+inner join OrderItems oi 
+on p.productid=oi.productid
+group by v.Vendorname,v.city
+)
+select * ,
+rank() over(order by totalsales desc) rnk 
+from cte;
+
+
+
+Task 14 – Top two orders per customer
+Use ROW_NUMBER() in a CTE or derived table to return the 
+two highest-value orders for each customer.
+
+with cte as(
+select o.Customerid custid,
+o.orderamount as amt,
+o.orderid
+from orders o 
+),
+cte2 as
+(
+select * ,
+ROW_NUMBER() over(partition by custid order by amt desc) as rn
+from cte)
+select * 
+from cte2 
+where rn<=2;
+
+
+Task 15 – Top-selling product in each category
+Calculate product sales and use RANK() or DENSE_RANK() to 
+return the top-selling product in each category, including ties.
+
+with cte as (
+    select
+        p.productid,
+        p.category,
+        sum(oi.quantity * oi.unitprice) as total_sales
+    from products p
+    inner join orderitems oi
+        on p.productid = oi.productid
+    group by p.productid, p.category
+),
+cte2 as (
+    select *,
+        rank() over(
+            partition by category
+            order by total_sales desc
+        ) as rnk
+    from cte
+)
+select *
+from cte2
+where rnk = 1;
+
+
+
+
+Task 16 – Percentage contribution
+Calculate each product's percentage contribution to total sales.
+ The contribution percentages should add up to approximately 100%.
+Then calculate each product's share of its own category sales.
+
+with cte as(
+select p.productid,
+p.productname ,
+sum(oi.quantity*oi.unitprice) as product_sales,
+sum(sum(oi.quantity*oi.unitprice))
+over() as total_sales,
+p.category ,
+sum(sum(oi.quantity*oi.unitprice))
+over(partition by p.category) as total_category_wise
+from products p 
+inner join orderitems oi 
+on p.productid=oi.productid 
+group by p.productid,
+p.productname,
+p.category
+)
+select * ,
+(product_sales/total_sales)*100 as perc_contri_to_total_sales,
+(product_sales/total_category_wise)*100 as perc_contri_per_category
+from cte ;
+
+ Show each order alongside the average order amount for that
+ customer's orders.
+ 
+ with cte as(
+ select o.orderid,
+ o.Customerid ,
+ sum(oi.quantity*oi.unitprice) as orderamount
+ from orders o 
+ inner join 
+ orderitems oi 
+ on o.orderid=oi.orderid
+ group by o.orderid,o.Customerid
+ )
+ select *,
+ avg(orderamount) over(partition by customerid) as average
+ from 
+ cte;
+
+ 
+ Find the second order placed by every customer using ROW_NUMBER().
+
+with cte as (
+select CustomerID,
+orderid,
+ROW_NUMBER()over(partition by Customerid order by orderdate,orderid) as rnk 
+from orders
+)
+select * 
+from cte where 
+rnk =2;
+
+ Display the difference between each order and the 
+previous order for the same customer.
+
+with cte as (
+select o.CustomerID,o.orderid,o.orderdate,
+sum(oi.quantity*oi.unitprice)as orderamt
+from orders o 
+inner join 
+orderitems oi 
+on o.orderid=oi.orderid
+group by o.orderid,o.customerid,o.orderdate
+)
+,cte2 as(
+select *,
+lag(orderamt)over(partition by customerid order by orderdate,orderid )as prev
+from cte
+)
+select * ,
+COALESCE(orderamt-prev,0) as diff 
+from cte2;
+
+ Find the largest order for every customer and return all ties.
+
+with cte as(
+select o.CustomerID,
+oi.orderid,
+sum(oi.quantity*oi.unitprice)as orderamt
+from orders o 
+inner join orderitems oi 
+on o.orderid=oi.orderid
+group by o.CustomerID,oi.orderid
+)
+,cte2 as(
+select * ,
+DENSE_RANK()over(partition by customerid order by orderamt desc)as rnk
+from cte
+)
+select * 
+from cte2 
+where rnk=1;
+
+
+ Divide customers into five spending groups using NTILE(5).
+
+select customerid,
+sum(OrderAmount) as total,
+NTILE(5) over(order by sum(OrderAmount)  desc) as groupsds
+from orders
+group by customerid;
+
+
+ Calculate cumulative company sales month by month.
+
+with cte as(
+select month(salesmonth) as monthn,year(salesmonth) as yearn,
+sum(salesamount) as sales_per_month
+from MonthlySales
+group by year(salesmonth),month(salesmonth)
+)
+select * ,
+sum(sales_per_month)over(order by yearn ,monthn rows between UNBOUNDED PRECEDING and CURRENT row)as cumulative_sum,
+sum(sales_per_month) over()as total_sales
+from cte;
+
+ Calculate percentage growth or decline for each product 
+compared with its previous month.
+
+with cte as(
+select Productid ,salesmonth,
+sum(salesamount) as total
+from MonthlySales
+group by Productid,SalesMonth
+)
+, cte2 as(
+select * ,
+lag(total) over(partition by Productid order by salesmonth ) as prev 
+from cte
+)
+select * ,
+((total-prev)/nullif(prev,0))*100 as per_growth
+from cte2;
+
+ Show each product's best sales month and sales amount.
+
+with cte as(
+select Productid ,month(salesmonth) as monthn,
+sum(salesamount) as total
+from MonthlySales
+group by Productid,month(salesmonth)
+)
+,cte2 as(
+SELECT * ,
+rank()over(partition by Productid order by total desc) as rnk 
+from cte
+)
+select * 
+from cte2 
+where rnk=1;
+
+ Rank products within each category by unit price.
+
+select productid,category,unitprice,
+rank() over(partition by category order by unitprice desc) as rnk
+from Products;
+
+ Find the top three customers in each city by total spend.
+
+with cte as(
+select c.customerid ,c.city,
+sum(o.orderamount)  as tot
+from customers c 
+inner join 
+orders o 
+on c.customerid=o.CustomerID
+group by c.city,c.customerid
+),
+cte2 as(
+select * ,
+rank()over(partition by city order by tot desc) as rnk 
+from cte 
+) 
+select * 
+from cte2 
+where rnk<=3;
+
+
+
+ Show each vendor's cumulative sales over time.
+
+with cte as(
+select v.Vendorid ,month(salesmonth) as monthn,
+sum(oi.quantity*oi.unitprice) as tot
+from Vendors v
+inner join Products p 
+on v.Vendorid=p.Vendorid 
+inner join orderitems oi 
+on p.Productid=oi.Productid
+inner join MonthlySales m 
+on oi.Productid=m.Productid
+group by v.Vendorid,month(salesmonth)
+)
+select * ,
+sum(tot) over(partition by Vendorid order by monthn ) as cumu 
+from cte;
+
+
+WITH cte AS (
+    SELECT
+        v.VendorID,
+        m.SalesMonth,
+        SUM(m.SalesAmount) AS monthly_sales
+    FROM Vendors v
+    INNER JOIN Products p
+        ON v.VendorID = p.VendorID
+    INNER JOIN MonthlySales m
+        ON p.ProductID = m.ProductID
+    GROUP BY v.VendorID, m.SalesMonth
+)
+SELECT *,
+    SUM(monthly_sales) OVER (
+        PARTITION BY VendorID
+        ORDER BY SalesMonth
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS cumulative_sales
+FROM cte;
+
+ Identify months where company sales decreased compared with 
+the previous month.
+
+with cte as(
+select month(salesmonth) as monthn,
+sum(salesamount) as this
+from monthlysales
+group by month(salesmonth)
+) ,
+cte2 as(
+select * ,
+lag(this) over(order by monthn) as prev
+from cte
+)
+,cte3 as(
+select * ,
+prev-this as diff
+from cte2
+)
+select * 
+from cte3
+where 
+diff >0;

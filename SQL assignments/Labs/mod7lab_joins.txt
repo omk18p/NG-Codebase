@@ -1,0 +1,520 @@
+CREATE TABLE Customers (
+CustomerID INT PRIMARY KEY,
+CustomerName VARCHAR(100),
+City VARCHAR(50),
+Email VARCHAR(100)
+);
+CREATE TABLE Orders (
+OrderID INT PRIMARY KEY,
+CustomerID INT,
+OrderDate DATE,
+OrderStatus VARCHAR(30),
+FOREIGN KEY (CustomerID) REFERENCES Customers(CustomerID)
+);
+CREATE TABLE Products (
+ProductID INT PRIMARY KEY,
+ProductName VARCHAR(100),
+Category VARCHAR(50),
+Price DECIMAL(10,2)
+);
+CREATE TABLE OrderItems (
+OrderItemID INT PRIMARY KEY,
+OrderID INT,
+ProductID INT,
+Quantity INT,
+FOREIGN KEY (OrderID) REFERENCES Orders(OrderID),
+FOREIGN KEY (ProductID) REFERENCES Products(ProductID)
+);
+CREATE TABLE Employees (
+EmployeeID INT PRIMARY KEY,
+EmployeeName VARCHAR(100),
+ManagerID INT
+);
+
+
+
+Task 1 – INNER JOIN
+Display customer names along with their order IDs, order dates, and order statuses.
+Expected columns: CustomerName, OrderID, OrderDate, OrderStatus
+
+select c.customerid,c.customerName
+from customers c
+inner join 
+orders o 
+on c.customerid=o.customerid;
+
+
+Task 2 – LEFT JOIN
+Display all customers, including customers who have never placed an order.
+Expected columns: CustomerID, CustomerName, OrderID
+
+
+select c.customerid,c.customerName,o.orderid
+from customers c
+left join 
+orders o 
+on c.customerid=o.customerid;
+
+
+
+Task 3 – Find Customers Without Orders
+Identify customers who have never placed an order. Use LEFT JOIN and IS NULL.
+Hint: Join Customers to Orders, then filter for rows where the order key is NULL.
+
+
+select c.customerid,c.customerName,o.orderid
+from customers c
+left join 
+orders o 
+on c.customerid=o.customerid
+where o.orderid is null;
+
+
+Task 4 – Multiple-Table JOIN
+Join Customers, Orders, OrderItems, and Products. Display customer name, order ID, product name, quantity, and product
+price.
+Expected columns: CustomerName, OrderID, ProductName, Quantity, Price
+
+select c.CustomerName,o.OrderID, p.ProductName, oi.Quantity, p.Price
+from customers c
+inner join
+orders o
+on c.customerid=o.customerid
+inner join 
+orderitems oi
+on oi.orderid=o.orderid
+inner join 
+products p
+on p.productid=oi.productid;
+
+Task 5 – Calculate Order Value
+Display each order ID and its total order value. Calculate each line amount as Quantity multiplied by Product Price, then
+aggregate by order.
+Expected columns: OrderID, TotalOrderValue
+Hint: Use SUM(Quantity * Price) and GROUP BY OrderID.
+
+select o.orderid,sum(oi.quantity*p.price) as TotalOrderValue
+from orders as o 
+inner join 
+orderitems as oi 
+on o.orderid=oi.orderid
+inner join products p
+on p.productid=oi.productid
+group by o.orderid;
+
+Task 6 – INNER JOIN with GROUP BY
+Display each customer's name and the total number of orders placed. Include only customers who have placed at least one
+order.
+Expected columns: CustomerName, TotalOrders
+Hint: Use INNER JOIN, COUNT(OrderID), and GROUP BY.
+
+select c.customername,count(o.orderid) as totalorders
+from customers c
+inner join 
+orders o 
+on c.customerid=o.customerid
+group by c.customerName;
+
+Task 7 – LEFT JOIN with Aggregation
+Display all customers and their total number of orders. Customers without 
+orders must show zero instead of NULL.
+Expected columns: CustomerName, TotalOrders
+Hint: Use LEFT JOIN, COUNT(Orders.OrderID), and ISNULL or COALESCE where 
+appropriate.
+
+select c.customername,coalesce(count(o.orderid),0) as totalorders
+from customers as c
+left join 
+orders o 
+on c.customerid=o.customerid
+group by c.customername;
+
+
+Task 8 – FULL OUTER JOIN
+Create a Customers_Archive table and insert records that overlap with
+ Customers as well as records that exist only in the
+archive. Use FULL OUTER JOIN to identify matching customers, current-only 
+customers, and archive-only customers.
+Expected columns: CurrentCustomerID, ArchiveCustomerID, MatchStatus
+Hint: Use CASE with NULL checks on the two customer IDs to classify each row.
+
+FLAGGED
+
+
+Task 9 – SELF JOIN
+Using Employees, display each employee's name along with their manager's name. Employees without a manager should still
+be included.
+Expected columns: EmployeeName, ManagerName
+ 
+ select e.employeename as employeename,
+ m.employeename as managername
+ from employees e 
+ left join 
+ employees m 
+ on e.managerid=m.employeeid;
+ 
+Task 10 – CROSS JOIN
+Display every possible combination of customers and products.
+ Calculate how many rows the CROSS JOIN generates.
+Expected columns: CustomerName, ProductName
+Hint: The number of combinations equals the number of customers multiplied 
+by the number of products.
+
+SELECT
+    c.CustomerName,
+    p.ProductName
+FROM Customers c
+CROSS JOIN Products p;
+
+Task 11 – JOIN with Filtering
+Display customer names and product names for orders whose status is Completed.
+Expected columns: CustomerName, ProductName, OrderStatus
+Hint: Join the required tables and filter Orders.OrderStatus = 'Completed'.
+
+select c.customerName ,p.productname,o.orderstatus
+from customers c 
+inner join 
+orders o 
+on c.customerid=o.customerid
+inner join 
+orderitems oi 
+on o.orderid=oi.orderid 
+inner join 
+products p 
+on p.productid=oi.productid
+where o.orderstatus='Completed';
+
+Task 12 – JOIN with HAVING
+Find customers whose total purchase quantity is greater than 2. 
+Display customer name and total quantity purchased.
+
+Expected columns: CustomerName, TotalQuantity
+Hint: Aggregate OrderItems.Quantity by customer and filter groups using HAVING.
+
+
+select c.customername, sum(oi.quantity) as totalQty
+from customers c
+inner join 
+orders o 
+on c.customerid=o.customerid
+inner join 
+orderitems oi 
+on oi.orderid=o.orderid
+group by c.customername 
+having totalQty>2;
+
+
+
+A. INNER JOIN and Multi-Table JOINs
+7. Display each order with the customer name and city. Sort by order date 
+from newest to oldest.
+
+select c.customername,c.city,o.orderdate
+from customers c
+inner join 
+orders o 
+on c.customerid =o.customerid
+order by o.orderdate desc;
+
+8. Display customer name, order ID, product name, quantity, and line amount 
+(Quantity × Price) for every order item.
+
+
+select c.customername,o.orderid,(p.price*oi.quantity) as line_amount
+from customers c
+inner join 
+orders o 
+on c.customerid =o.customerid
+inner join orderitems oi 
+on o.orderid=oi.orderid
+inner join products p 
+on p.productid=oi.productid;
+
+9. Show only products that have been ordered at least once.
+ Display product name and the number of distinct orders
+containing it.
+
+select p.productid,p.productname,count(distinct o.orderid) as distinctO
+from 
+orders o 
+inner join orderitems oi 
+on o.orderid=oi.orderid
+inner join products p 
+on p.productid=oi.productid
+group by p.productid ,p.productname
+having distinctO>0;
+
+10. Display Completed orders with customer names and total value of each order.
+B. LEFT JOIN and Unmatched Records
+
+select o.orderid,c.customerName,sum(oi.quantity*p.price)as totalvalue
+from customers c 
+inner join 
+orders o 
+on c.customerid=o.customerid 
+inner join orderitems oi 
+on o.orderid=oi.orderid 
+inner join products p 
+on p.productid=oi.productid
+where o.orderstatus='Completed'
+group by c.customername,o.orderid;
+
+11. List all customers and their order dates. Customers without orders must also appear.
+
+select c.customername,o.orderdate
+from customers c
+left join 
+orders o 
+on c.customerid=o.customerid ;
+
+12. Find customers who have placed orders but have never placed a Completed order.
+
+flgged 
+
+select c.customername,o.orderstatus
+from customers c 
+inner join orders o 
+on c.customerid=o.customerid 
+where o.orderstatus !='Completed';
+
+13. Find products that have never been included in any order.
+
+select p.productname ,o.orderid
+from products as p 
+left join 
+orderitems oi 
+on p.productid=oi.productid 
+left join 
+orders o 
+on oi.orderid=o.orderid
+where o.orderid is null ;
+
+14. Display every product and its total quantity sold. Products with no sales should show 0.
+C. FULL OUTER JOIN and Data Reconciliation
+
+select p.productid,p.productname ,
+coalesce(sum(o.quantity),0) as total_qty
+from products p 
+left join 
+orderitems o 
+on p.productid=o.productid 
+group by productid;
+
+
+15. Create a Products_Archive table with matching ProductIDs,
+ IDs found only in Products, and IDs found only in
+Products_Archive. Use FULL OUTER JOIN to compare both lists.
+
+SELECT
+    p.ProductID AS CurrentID,
+    a.ProductID AS ArchiveID,
+    p.ProductName AS CurrentProduct,
+    a.ProductName AS ArchiveProduct
+FROM Products p
+LEFT JOIN Products_Archive a
+    ON p.ProductID = a.ProductID
+
+UNION
+
+SELECT
+    p.ProductID AS CurrentID,
+    a.ProductID AS ArchiveID,
+    p.ProductName AS CurrentProduct,
+    a.ProductName AS ArchiveProduct
+FROM Products p
+RIGHT JOIN Products_Archive a
+    ON p.ProductID = a.ProductID;
+
++-----------+-----------+----------------+----------------+
+| CurrentID | ArchiveID | CurrentProduct | ArchiveProduct |
++-----------+-----------+----------------+----------------+
+|       201 |       201 | Laptop         | Laptop         |
+|       202 |       202 | Mouse          | Mouse          |
+|       203 |       203 | Keyboard       | Keyboard       |
+|       204 |      NULL | Mobile         | NULL           |
+|       205 |      NULL | Headphones     | NULL           |
+|       206 |      NULL | Monitor        | NULL           |
+|      NULL |       207 | NULL           | Printer        |
+|      NULL |       208 | NULL           | Webcam         |
++-----------+-----------+----------------+----------------+
+
+
+16. Classify each product as 'Available in Both', 'Only in Current',
+ or 'Only in Archive'.
+
+with unioncte as(
+SELECT
+    p.ProductID AS CurrentID,
+    a.ProductID AS ArchiveID,
+    p.ProductName AS CurrentProduct,
+    a.ProductName AS ArchiveProduct
+	
+FROM Products p
+LEFT JOIN Products_Archive a
+    ON p.ProductID = a.ProductID
+
+UNION
+
+SELECT
+    p.ProductID AS CurrentID,
+    a.ProductID AS ArchiveID,
+    p.ProductName AS CurrentProduct,
+    a.ProductName AS ArchiveProduct
+FROM Products p
+RIGHT JOIN Products_Archive a
+    ON p.ProductID = a.ProductID
+) 
+select * , 
+case when currentid=archiveid 
+       then 'Available'
+	  when currentid is not null 
+	  then 'Only in current'
+	  else 
+	   'only in archive'
+ end as classification
+ from unioncte;
+
+17. Use Customers and a Customers_Archive table to identify customer
+records missing from either the current or archive
+dataset.
+D. SELF JOIN and CROSS JOIN
+CREATE TABLE Customers_Archive (
+    CustomerID INT PRIMARY KEY,
+    CustomerName VARCHAR(100),
+    City VARCHAR(50),
+    Email VARCHAR(100)
+);
+INSERT INTO Customers_Archive VALUES
+(1, 'Amit Sharma', 'Pune', 'amit@gmail.com'),
+(2, 'Priya Patil', 'Mumbai', 'priya@gmail.com'),
+(3, 'Rahul Verma', 'Delhi', 'rahul@gmail.com'),
+(7, 'Rohan Shah', 'Kolhapur', 'rohan@gmail.com'),
+(8, 'Pooja Desai', 'Satara', 'pooja@gmail.com');
+
+with unioncte as(
+select c.customerid as currentid,
+a.customerid as archiveid ,
+c.customername as currentname,
+a.customername as archivename
+from customers c 
+left join 
+customers_archive a 
+on c.customerid=a.customerid
+
+union 
+
+select c.customerid as currentid,
+a.customerid as archiveid ,
+c.customername as currentname,
+a.customername as archivename
+from customers c 
+right join 
+customers_archive a 
+on c.customerid=a.customerid
+)
+select *,
+CASE WHEN CurrentID IS NOT NULL AND ArchiveID IS NOT NULL
+            THEN 'Available in Both'
+        WHEN CurrentID IS NOT NULL
+            THEN 'Only in Current'
+        ELSE 'Only in Archive'
+    END AS Classification
+from unioncte;
+
+
+18. Display each employee with their manager. 
+Include employees who do not report to another employee.
+
+select
+    e.employeename,
+    m.employeename as managername
+from employees e
+left join employees m
+    on e.managerid = m.employeeid;
+
+19. Display employees who report to the same manager. Do not pair an 
+employee with themselves or show reversed
+duplicate pairs.
+
+FLAGGED
+
+select
+    e1.employeename as employee1,
+    e2.employeename as employee2,
+    m.employeename as managername
+from employees e1
+join employees e2
+    on e1.managerid = e2.managerid
+    and e1.employeeid < e2.employeeid
+join employees m
+    on e1.managerid = m.employeeid;
+
+20. Generate all possible combinations of customers and products. 
+State how many rows the CROSS JOIN returns.
+E. JOINs with Aggregation and Business Analysis
+select
+    c.customername,
+    p.productname
+from customers c
+cross join products p;
+
+21. Find customers who have placed at least two orders.
+Display customer name and order count.
+
+select
+    c.customername,
+    count(o.orderid) as ordercount
+from customers c
+inner join orders o
+    on c.customerid = o.customerid
+group by c.customerid, c.customername
+having count(o.orderid) >= 2;
+
+22. Find the top three products by total quantity sold.
+
+select
+    p.productname,
+    sum(oi.quantity) as total_quantity_sold
+from products p
+inner join orderitems oi
+    on p.productid = oi.productid
+group by p.productid, p.productname
+order by total_quantity_sold desc
+limit 3;
+
+23. Calculate each customer's total spending using only Completed orders.
+Include customers with no Completed orders and
+show 0.
+
+FLAGGED
+
+24. Find customers whose total spending across Completed orders
+ is greater than 30,000.
+ 
+ select
+    c.customername,
+    sum(oi.quantity * p.price) as total_spending
+from customers c
+inner join orders o
+    on c.customerid = o.customerid
+inner join orderitems oi
+    on o.orderid = oi.orderid
+inner join products p
+    on oi.productid = p.productid
+where o.orderstatus = 'Completed'
+group by c.customerid, c.customername
+having sum(oi.quantity * p.price) > 30000;
+
+25. For each product category, calculate total quantity sold and 
+total sales value. Show only categories with sales value
+greater than 10,000.
+
+select
+    p.category,
+    sum(oi.quantity) as total_quantity,
+    sum(oi.quantity * p.price) as total_sales_value
+from products p
+inner join orderitems oi
+    on p.productid = oi.productid
+group by p.category
+having sum(oi.quantity * p.price) > 10000;

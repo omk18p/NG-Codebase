@@ -1,0 +1,210 @@
+Task 1 – Single-row subquery
+Find products whose price is greater than the average price of all 
+products. Return ProductID, ProductName, and Price.
+
+select ProductID, ProductName, Price
+from products 
+where price>(
+select avg(price)
+from products
+);
+
+Task 2 – Subquery with department average
+Find employees whose salary is greater than the average salary
+ of employees in the Sales department. Return employee name,
+department, and salary.
+
+select EmployeeName,department,salary
+from employees
+where salary>
+(
+select avg(salary)
+from employees 
+where department='Sales'
+);
+
+
+Task 3 – Multi-row subquery using IN
+Find customers who have placed at least one Completed order.
+Return CustomerID and CustomerName.
+ 
+select customerid,customername 
+from customers 
+where customerid in (
+select customerid
+from orders 
+where orderstatus='Completed'
+group by customerid
+having count(orderid)>=1
+);
+ 
+Task 4 – ANY and ALL
+Find products priced higher than at least one Accessories product. Write a second query to find products priced higher than every
+Accessories product. MySQL supports ANY and ALL with subqueries.
+
+select productname
+from products
+where price>
+Any(
+select price 
+from products 
+where category='Accessories'
+);
+
+select productname
+from products
+where price>
+all(
+select price 
+from products 
+where category='Accessories'
+);
+
+Task 5 – Correlated subquery
+Find products whose price is greater than the average price 
+in their own category. Return product name, category, and price.
+
+select * 
+from products p1
+where p1.price>(
+select 
+avg(price)
+ from products p2
+where p2.category=p1.category
+);
+
+Task 6 – Correlated order count
+Find customers whose order count is greater than the 
+average order count among customers who have placed at least
+one order.
+ 
+ flagged 
+ 
+ 
+ 
+Task 7 – EXISTS
+Find customers who have at least one Completed order. 
+Use EXISTS and correlate Orders.CustomerID with Customers.
+CustomerID.
+
+select c1.customerid 
+from customers as c1
+where exists(
+select customerid 
+from 
+orders o
+where OrderStatus='Completed' and 
+c1.customerid=o.customerid
+);
+
+Task 8 – NOT EXISTS
+Find customers who have never placed an order. 
+Use NOT EXISTS rather than NOT IN.
+
+select customerid 
+from customers as c1 
+where 
+not exists (
+select 1 from orders o 
+where orderstatus='Completed' 
+and o.customerid=c1.customerid
+);
+ to identify CustomerID.
+
+
+Task 9 – Nested subquery
+Find customers who purchased a Laptop. 
+Use Products to identify ProductID, OrderItems to 
+identify OrderID, and Orders
+
+SELECT CustomerID
+FROM Orders
+WHERE OrderID IN (
+    SELECT OrderID
+    FROM OrderItems
+    WHERE ProductID IN (
+        SELECT ProductID
+        FROM Products
+        WHERE ProductName = 'Laptop'
+    )
+);
+
+
+Task 10 – CTE for customer spending
+Create a CTE that calculates each customer's total spending 
+on Completed orders. Display customers whose total spend exceeds
+30,000.
+
+with cte as(
+select c.customerid ,c.customername,
+sum(oi.unitprice*oi.quantity) as total_per_cust
+from customers c 
+inner join orders o 
+on c.customerid=o.customerid 
+inner join orderitems oi 
+on o.orderid=oi.orderid 
+where o.orderstatus='Completed'
+group by c.customerid
+)
+select * 
+from cte 
+where total_per_cust >30000;
+
+
+Task 11 – Multiple CTEs
+Create one CTE for completed-order totals by customer and 
+another CTE for customer details. Join both CTEs to display 
+customer name, city, and total spending.
+
+with cte as(
+select c.customerid ,c.customername,
+sum(oi.unitprice*oi.quantity) as total_per_cust
+from customers c 
+inner join orders o 
+on c.customerid=o.customerid 
+inner join orderitems oi 
+on o.orderid=oi.orderid 
+where o.orderstatus='Completed'
+group by c.customerid
+)
+,cte2 as(
+
+select * 
+from customers
+
+)
+select ct2.*,ct1.total_per_cust
+from cte2 as ct2
+inner join 
+cte as ct1
+on ct1.customerid=ct2.customerid;
+
+
+Task 12 – Recursive CTE for employee hierarchy
+Display the employee hierarchy starting from the 
+top-level manager. Return employee ID, employee name,
+ manager ID, and
+hierarchy level. MySQL recursive CTE syntax uses WITH RECURSIVE.
+WITH RECURSIVE EmployeeHierarchy AS (
+SELECT EmployeeID, EmployeeName, ManagerID, 1 AS HierarchyLevel
+FROM Employees
+WHERE ManagerID IS NULL
+UNION ALL
+
+
+Module 9 | MySQL Practical Lab • Page 5
+
+SELECT e.EmployeeID, e.EmployeeName, e.ManagerID,
+eh.HierarchyLevel + 1
+FROM Employees e
+JOIN EmployeeHierarchy eh ON e.ManagerID = eh.EmployeeID
+)
+SELECT * FROM EmployeeHierarchy
+ORDER BY HierarchyLevel, EmployeeID;
+
+Task 13 – CTE-based transformation
+Create a CTE that calculates line amount (Quantity × UnitPrice) for every order item. In the outer query, calculate total order value by
+OrderID.
+Task 14 – Business KPI calculation
+Use a CTE to calculate one row per Completed order. From that result, calculate total completed sales, number of completed orders,
+and average order value.
